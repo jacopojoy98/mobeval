@@ -13,6 +13,10 @@
 # it instead of starting over (same epoch count, learning-rate schedule and optimizer state):
 #   qsub -v MODEL=TrajGPT,RESUME=1 jobs/train_model.pbs
 #
+# To train a model that FINISHED for more epochs, raise `epochs` and add `continue: true` to its
+# train: section in the config, then submit as usual (no RESUME needed). It carries on from the last
+# epoch's snapshot (train: save_every), and keeps the old best weights until an epoch beats them.
+#
 # Two models of one config can train side by side, one job each (at most 2 running jobs per user):
 #   qsub -v CONFIG=$PWD/examples/configs/omnitraj_city.yaml,RESULTS_DIR=$HOME/results_milan,MODEL=OmniTraj,RESUME=1 jobs/train_model.pbs
 #   qsub -v CONFIG=$PWD/examples/configs/omnitraj_city.yaml,RESULTS_DIR=$HOME/results_milan,MODEL=OmniTraj-paper,RESUME=1 jobs/train_model.pbs

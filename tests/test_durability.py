@@ -249,16 +249,16 @@ def test_an_interrupted_model_is_continued_not_accepted_as_final(tmp_path):
     spec = {"name": "M", "type": "unitraj", "train": {"epochs": 10}}
     ck = tmp_path / "checkpoints" / "M.pt"
 
-    assert _resume_training(spec, cfg, only_missing=True) == (True, None)      # nothing there yet
+    assert _resume_training(spec, cfg, only_missing=True) == (True, None, None)  # nothing there yet
 
     save_checkpoint(ck, model, "unitraj", {}, history=[{"epoch": 3}], quiet=True, complete=False)
     assert checkpoint_status(ck) == "partial"
-    train_it, continue_from = _resume_training(spec, cfg, only_missing=True)
-    assert train_it and continue_from == str(ck), "a half-trained model must be continued"
+    train_it, continue_from, mode = _resume_training(spec, cfg, only_missing=True)
+    assert train_it and continue_from == str(ck) and mode == "resume", "a half-trained model must be continued"
 
     save_checkpoint(ck, model, "unitraj", {}, history=[{"epoch": 10}], quiet=True, complete=True)
     assert checkpoint_status(ck) == "complete"
-    assert _resume_training(spec, cfg, only_missing=True) == (False, None)     # finished: skip it
+    assert _resume_training(spec, cfg, only_missing=True) == (False, None, None)  # finished: skip it
 
     assert _resume_training(spec, cfg, only_missing=False)[0] is True          # plain `train` retrains
 

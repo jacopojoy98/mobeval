@@ -110,6 +110,10 @@ def make_optimizer(params, cfg: TrainConfig):
 _LIVE_STATE: Optional[Callable[[], dict]] = None
 # Set by `resuming(path)`: the next `fit` continues the run stored in that checkpoint.
 _RESUME_FROM: Optional[str] = None
+# Set by `extending(last, kept)`: the next `fit` carries a FINISHED run on for more epochs.
+_EXTEND_FROM: Optional[tuple] = None
+# Set by `fit` just before it saves the last epoch's snapshot: that save also keeps the train state.
+_STATE_IN_SNAPSHOT = False
 
 
 @contextlib.contextmanager
@@ -124,6 +128,42 @@ def resuming(path):
         yield
     finally:
         _RESUME_FROM = None
+
+
+@contextlib.contextmanager
+def extending(last, kept=None):
+    """Within this block, the (first) `fit` carries on a training that FINISHED, up to the epochs of
+    the current config (`train: {continue: true}`).
+
+    `last` is the snapshot of its last epoch (train.save_every), whose weights the adapter loads
+    (init_from): the run goes on from where it stopped - epoch count, history, learning-rate
+    schedule (replayed with the current config) - and with the optimizer state and data order when
+    the snapshot holds them (the last-epoch snapshot does, from this version on). `kept` is the
+    checkpoint the training kept (the lowest validation loss): its weights stay the best until an
+    epoch of the continued run beats them, exactly as if the run had been set up longer from the
+    start."""
+    global _EXTEND_FROM
+    _EXTEND_FROM = (str(last), str(kept) if kept else None)
+    try:
+        yield
+    finally:
+        _EXTEND_FROM = None
+
+
+def _kept_weights(kept_path, history: List[dict], best: float) -> dict:
+    """The state dict of the checkpoint a finished training kept, checked against the history the
+    continued run starts from: its epoch must be in that history, with the best validation loss."""
+    ck = torch.load(kept_path, map_location="cpu", weights_only=False)
+    kh = [h for h in (ck.get("history") or []) if h.get("val_loss") is not None]
+    if not kh:
+        raise ValueError(f"{kept_path}: the kept checkpoint has no training history to continue from")
+    ke = int(min(kh, key=lambda h: float(h["val_loss"]))["epoch"])
+    at = [h for h in history if int(h["epoch"]) == ke]
+    if not at or abs(float(at[0]["val_loss"]) - best) > 1e-9 * max(1.0, abs(best)):
+        raise ValueError(
+            f"the kept weights ({kept_path}, epoch {ke}) are newer than the snapshot the training would "
+            f"continue from (epoch {int(history[-1]['epoch'])}); continue from a snapshot at or after epoch {ke}")
+    return ck["state_dict"]
 
 
 def _amp_context(cfg: TrainConfig, model: nn.Module):
@@ -356,9 +396,12 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
     validation loss. That extra pass leaves the training itself unchanged.
 
     Inside `resuming(path)` the loop continues the run stored in that checkpoint instead of
-    starting at epoch 1 (see `resuming`).
+    starting at epoch 1 (see `resuming`); inside `extending(last, kept)` it carries a finished run
+    on to cfg.epochs (see `extending`). With save_every, the last epoch's weights are always kept
+    as a snapshot (with the optimizer state), whether or not the epoch is a multiple of N, so a
+    finished training can be continued later.
     """
-    global _LIVE_STATE, _RESUME_FROM
+    global _LIVE_STATE, _RESUME_FROM, _EXTEND_FROM
     set_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     opt = make_optimizer(params if params is not None else model.parameters(), cfg)
@@ -377,8 +420,17 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
     amp = autocast if autocast is not None else contextlib.nullcontext
     best, best_state, bad, history, start = math.inf, None, 0, [], 1
     resume_from, _RESUME_FROM = _RESUME_FROM, None                 # only the first fit of a resumed training
-    if resume_from:
+    extend_from, _EXTEND_FROM = _EXTEND_FROM, None                 # ... or of a continued one
+    if extend_from and not resume_from:
+        resume_from = extend_from[0]
+    else:
+        extend_from = None
+    if extend_from:
         ck = torch.load(resume_from, map_location="cpu", weights_only=False)
+        if not ck.get("history"):
+            raise ValueError(f"{resume_from} has no training history: it cannot be continued")
+    if resume_from:
+        ck = ck if extend_from else torch.load(resume_from, map_location="cpu", weights_only=False)
         history = [dict(h) for h in (ck.get("history") or [])]
         state = ck.get("train_state") or {}
         if history:
@@ -411,9 +463,25 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
                 rng = np.random.default_rng([cfg.seed, start])
                 how += ("; the optimizer starts afresh (its moments were not saved in this checkpoint, "
                         "written by an older mobeval) - they re-adapt within a few hundred steps")
-            best_state = copy.deepcopy(model.state_dict())          # the weights loaded ARE the best so far
-            log.info(f"continuing the interrupted training at epoch {start} of {cfg.epochs} "
-                     f"(best val {best:.4f}; {how})")
+            if extend_from:
+                # the weights loaded are the LAST epoch's; the best ones are those the training kept
+                best_state = (_kept_weights(extend_from[1], history, best) if extend_from[1]
+                              else copy.deepcopy(model.state_dict()))
+                if not extend_from[1]:                             # nothing kept: selection restarts here
+                    best, bad = float(history[-1]["val_loss"]), 0
+                lr_now, lr_was = opt.param_groups[0].get("lr"), history[-1].get("lr")
+                lr_text = (f"; learning rate {lr_now:.3g}" if lr_now is not None else "") + (
+                    f" (epoch {start - 1} ran at {float(lr_was):.3g})" if lr_was is not None else "")
+                if cfg.epochs < start:
+                    log.warning(f"nothing to continue: the training already ran {start - 1} epochs "
+                                f"and train.epochs is {cfg.epochs}")
+                log.info(f"continuing the finished training at epoch {start} of {cfg.epochs} from the "
+                         f"epoch-{start - 1} weights (the kept ones, val {best:.4f}, stay the best until an "
+                         f"epoch beats them; {how}{lr_text})")
+            else:
+                best_state = copy.deepcopy(model.state_dict())      # the weights loaded ARE the best so far
+                log.info(f"continuing the interrupted training at epoch {start} of {cfg.epochs} "
+                         f"(best val {best:.4f}; {how})")
     log_path = loss_log_path(log_to) if log_to else None
     te_batches = (_train_eval_batches(n_train, cfg.batch_size, cfg.train_eval_samples, cfg.seed)
                   if log_path is not None else [])
@@ -434,6 +502,23 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
                 "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
 
     _LIVE_STATE = train_state if cfg.save_train_state else None
+    snapshot = getattr(on_best, "snapshot", None)
+
+    def keep_snapshot(final: bool):
+        """The live weights of this epoch (not the best) in snapshots/; the last epoch's also keeps
+        the optimizer state and data order, for a later `train: {continue: true}`."""
+        global _STATE_IN_SNAPSHOT
+        _STATE_IN_SNAPSHOT = bool(final and cfg.save_train_state)
+        try:
+            where = snapshot(history, epoch)
+        except Exception as e:                                      # noqa: BLE001
+            log.warning(f"could not save the epoch-{epoch} snapshot: {e!r}")
+        else:
+            rep.event("snapshot", model=who, epoch=epoch, path=str(where),
+                      message=f"{who}: kept the epoch-{epoch} weights in {where}")
+        finally:
+            _STATE_IN_SNAPSHOT = False
+
     try:
         for epoch in range(start, cfg.epochs + 1):
             model.train()
@@ -525,15 +610,8 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
                 sched.step(vl)
             elif sched is not None:
                 sched.step()
-            snapshot = getattr(on_best, "snapshot", None)
-            if cfg.save_every and snapshot is not None and epoch % cfg.save_every == 0:
-                try:                                    # the live weights: this epoch's, not the best
-                    where = snapshot(history, epoch)
-                except Exception as e:                                      # noqa: BLE001
-                    log.warning(f"could not save the epoch-{epoch} snapshot: {e!r}")
-                else:
-                    rep.event("snapshot", model=who, epoch=epoch, path=str(where),
-                              message=f"{who}: kept the epoch-{epoch} weights in {where}")
+            if cfg.save_every and snapshot is not None and (epoch % cfg.save_every == 0 or epoch == cfg.epochs):
+                keep_snapshot(final=epoch == cfg.epochs)     # the last epoch always, so it can be continued
             if vl < best - 1e-6:
                 best, bad, best_state = vl, 0, copy.deepcopy(model.state_dict())
                 if on_best is not None:
@@ -551,6 +629,8 @@ def fit(model: nn.Module, n_train: int, n_val: int, loss_fn: Callable[[np.ndarra
                 bad += 1
                 if bad >= cfg.patience:
                     log.info(f"early stopping at epoch {epoch} (best val {best:.4f})")
+                    if cfg.save_every and snapshot is not None and epoch % cfg.save_every:
+                        keep_snapshot(final=True)
                     rep.event("early_stop", model=who, epoch=epoch, best_val=best,
                               message=f"{who}: early stop at epoch {epoch} (best val {best:.4g})")
                     break
@@ -579,9 +659,10 @@ def save_checkpoint(path, model: nn.Module, model_type: str, config: dict, meta:
     # to continue from these weights instead of accepting a half-trained model as final.
     blob = {"format": CHECKPOINT_FORMAT, "model_type": model_type, "config": config, "complete": complete,
             "meta": meta or {}, "history": history or [], "state_dict": model.state_dict()}
-    if not complete and _LIVE_STATE is not None:
+    if (not complete or _STATE_IN_SNAPSHOT) and _LIVE_STATE is not None:
         # An interim checkpoint written from inside `fit`: keep what a resumed job needs to carry
-        # on exactly (optimizer moments, data order). Final checkpoints do not carry it.
+        # on exactly (optimizer moments, data order). Final checkpoints do not carry it; the
+        # snapshot of the last epoch does, so a finished training can be continued exactly.
         try:
             blob["train_state"] = _LIVE_STATE()
         except Exception as e:                                      # noqa: BLE001
@@ -618,6 +699,34 @@ def checkpoint_status(path) -> str:
         except (OSError, json.JSONDecodeError):
             pass
     return "complete"                       # checkpoints from before this field existed
+
+
+def keep_as_snapshot(checkpoint, snapshot_dir) -> Optional[Path]:
+    """Copy the weights a finished training kept (its lowest validation loss) into snapshot_dir as
+    epoch_NNNN.pt of their epoch, with the history up to that epoch - before a continued training
+    replaces the checkpoint. Nothing is written when that snapshot exists already. -> its path."""
+    from .. import layout
+    checkpoint, snapshot_dir = Path(checkpoint), Path(snapshot_dir)
+    blob = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    hist = [dict(h) for h in (blob.get("history") or []) if h.get("val_loss") is not None]
+    if not isinstance(blob, dict) or blob.get("format") != CHECKPOINT_FORMAT or not hist:
+        return None
+    ke = int(min(hist, key=lambda h: float(h["val_loss"]))["epoch"])
+    path = snapshot_dir / f"epoch_{ke:04d}.pt"
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    blob = {**blob, "complete": True, "history": [h for h in blob["history"] if int(h["epoch"]) <= ke]}
+    blob.pop("train_state", None)
+    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+    torch.save(blob, tmp)
+    os.replace(tmp, path)
+    side = {k: blob[k] for k in ("model_type", "config", "complete", "meta", "history") if k in blob}
+    path.with_suffix(".json").write_text(json.dumps(side, indent=2,
+                                                    default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)))
+    layout.mirror(path)
+    layout.mirror(path.with_suffix(".json"))
+    return path
 
 
 def last_epoch(path) -> Optional[int]:

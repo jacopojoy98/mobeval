@@ -564,8 +564,11 @@ training, set `save_every` in the model's `train:` section:
 ```
 
 Every 50th epoch is then saved, with its own weights (best or not) and the history up to it, as
-`snapshots/<model>/epoch_0050.pt` (+ `.json`) next to `checkpoints/`. Snapshots never replace the
-checkpoint, are never resumed from, and are not copied back to scratch by the jobs. Each is as large
+`snapshots/<model>/epoch_0050.pt` (+ `.json`) next to `checkpoints/`. The last epoch is always
+saved too (with the optimizer state), whether or not it is a multiple of N: it is what
+`train: {continue: true}` starts from (see "Training a finished model for more epochs"). Snapshots
+never replace the checkpoint, an interrupted training never resumes from them, and the jobs do not
+copy them back to scratch. Each is as large
 as the checkpoint, so pick N with the disk quota in mind. To evaluate one, add it to the config under
 a new name:
 
@@ -622,6 +625,49 @@ Figures (`python plot_snapshots.py $RESULTS_DIR/runs/<run id> --out figures_snap
 | `42_snapshot_ranking` | each epoch's average position over the task families, next to the same epochs ordered by validation loss alone: where the lines part, the loss did not pick the epoch that does best |
 
 `--models` and `--families recovery location ...` restrict the figures.
+
+### Training a finished model for more epochs
+
+When the snapshots show a model still improving at its last epoch, carry the same training on
+instead of starting again: raise `epochs` and add `continue: true` in its `train:` section, then
+submit the usual training job with the same CONFIG and RESULTS_DIR.
+
+```yaml
+  - name: CLIPMobility
+    type: clip_mobility
+    train: {epochs: 4000, continue: true, batch_size: 64, lr: 1.0e-4, patience: 5000, save_every: 25, device: cuda}
+```
+
+```bash
+qsub -v CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml,RESULTS_DIR=$HOME/results/MilanDataset_LongTrain,MODEL=CLIPMobility jobs/train_model.pbs
+```
+
+- It starts from the weights of the **last** epoch, taken from the newest snapshot. The checkpoint
+  holds the best epoch's weights, so a model trained without `save_every` can only be continued
+  when its best epoch was its last one. If the newest snapshot is older than the last epoch, the
+  epochs after it are trained again. If it is older than the kept weights, mobeval stops.
+- It is the same run carrying on: epochs are numbered from where it stopped, the history and
+  `<model>.losses.csv` go on, and the learning-rate schedule is replayed with the config as it is
+  now. With `plateau` (the default) and `none` this is what a longer run would have done. `cosine`
+  spans the new `epochs`, so the rate jumps back up. The log prints the rate the run restarts at
+  next to the rate of the last epoch. The optimizer state and data order continue when the snapshot
+  holds them: last-epoch snapshots do from this version on. Older ones start the optimizer afresh,
+  and its moments re-adapt within a few hundred steps.
+- The weights the training kept (the lowest validation loss) stay the checkpoint until an epoch of
+  the continued run beats them, exactly as in one longer run. Before it starts, they are also saved
+  as the snapshot of their epoch, so they remain available whatever happens.
+- Already trained for `epochs`: nothing to do. No checkpoint: an ordinary training from the start.
+  The key can stay in the config.
+- If the job runs out of walltime, submit it again as it is. It carries on from the newest snapshot
+  (or from the best epoch, as `RESUME=1` does, when there is no snapshot after it). It never starts
+  over.
+- Patience counts from the best epoch of the whole run, so keep it above the new `epochs`.
+- `continue: /path/to/snapshots/<model>/epoch_2000.pt` names the snapshot explicitly. To start a
+  *new* training from some weights (fresh schedule, own name and checkpoint), use
+  `init_from: <file>` under another model name instead.
+
+Then run `mobeval snapshots` again. It finds the old and the new snapshots of the model together,
+so the curves run from epoch 0 to the new end.
 
 ## Surviving a crash or a walltime kill
 

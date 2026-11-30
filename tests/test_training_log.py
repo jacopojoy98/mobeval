@@ -318,7 +318,8 @@ def test_save_every_keeps_each_nth_epoch_beside_the_checkpoints(kind, ctx, tmp_p
     ck = tmp_path / "checkpoints"
     ad = _train(kind, ctx, ck / "M.pt", epochs=5, save_every=2)
     snaps = tmp_path / "snapshots" / "M"
-    assert sorted(p.name for p in snaps.glob("*.pt")) == ["epoch_0002.pt", "epoch_0004.pt"]
+    # every 2nd epoch, and the last one always (what `train: {continue: true}` starts from)
+    assert sorted(p.name for p in snaps.glob("*.pt")) == ["epoch_0002.pt", "epoch_0004.pt", "epoch_0005.pt"]
     assert not (ck / "snapshots").exists()                  # jobs never copy them back to scratch
     side = json.loads((snaps / "epoch_0004.json").read_text())
     assert side["history"][-1]["epoch"] == 4                 # the weights of epoch 4, whatever was best

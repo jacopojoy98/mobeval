@@ -59,6 +59,12 @@ and the validation split (`mobeval snapshots`, `cmd_snapshots` + `snapshots.py`,
 the snapshots of `train.save_every` one model at a time). A new task that reads the scored split
 some other way must follow `eval_split` too.
 
+Training carries on in three ways, all through `fit` in `nn/common.py`: an interrupted run resumes
+from its interim checkpoint (`resuming`, `mobeval train --resume`); a finished run is continued for
+more epochs from its last-epoch snapshot (`extending`, `train: {continue: true}`, decided in
+`cli._continue_plan`), keeping the old best weights as the best until beaten; and `init_from` starts
+a new training from given weights.
+
 ## 2. The data views (read these two classes first)
 
 Everything a model or a task receives is one of two containers in `data.py`.

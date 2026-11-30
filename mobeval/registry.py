@@ -85,6 +85,8 @@ def train_model(spec: dict, ctx, output_dir) -> Path:
         kwargs["arch"] = spec["arch"]
     init_from = tr.pop("init_from", None)
     continuing = bool(tr.pop("resume", False)) and bool(init_from)
+    tr.pop("continue", None)                   # decided by `mobeval train` (cli._resume_training)
+    extending = bool(tr.pop("extend", False)) and bool(init_from) and not continuing
     if isinstance(init_from, str) and init_from.startswith("model:"):
         # another model of this config, e.g. a fine-tuning run starting from the pre-trained model:
         # resolved to wherever that model's checkpoint lives in THIS run (also inside a PBS job,
@@ -107,6 +109,18 @@ def train_model(spec: dict, ctx, output_dir) -> Path:
     if continuing:
         from .nn.common import resuming
         carry_on = resuming(init_from)
+    elif extending:
+        # a finished training carried on: init_from is its last-epoch snapshot; the checkpoint at
+        # `out` holds the weights it kept, which stay the best until the continued run beats them
+        from .nn.common import extending as carry_on_from, keep_as_snapshot
+        kept = out if out.exists() and tr.get("restore_best", True) else None
+        if kept is not None:
+            root = out.parent.parent if out.parent.name == "checkpoints" else out.parent
+            kept_copy = keep_as_snapshot(out, root / "snapshots" / out.stem)
+            if kept_copy:
+                log.info(f"{spec['name']}: the weights it kept are also in {kept_copy}, "
+                         f"so they stay available whatever the continued training keeps")
+        carry_on = carry_on_from(init_from, kept)
     else:
         carry_on = contextlib.nullcontext()
     try:

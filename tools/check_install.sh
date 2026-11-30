@@ -33,6 +33,7 @@ check mobeval/snapshots.py            "def summarize"         "which epoch is be
 check mobeval/tasks.py                'scored = getattr(ctx, "eval_split"' "generation scored on the split being evaluated"
 check jobs/evaluate_snapshots.pbs     "run_mobeval snapshots" "snapshot evaluation job"
 check plot_snapshots.py               "def fig_ranking"       "snapshot figures (plot_snapshots.py 40-42)"
+check mobeval/cli.py                    "def _continue_plan"    "continue a finished training (train: continue)"
 check plot_fit.py                      "def fig_terms"         "training figures (plot_fit.py 22-24)"
 check jobs/env.sh                      'cp -r -u'              "jobs sharing RESULTS_DIR keep each other's checkpoints"
 check jobs/env.sh                      'cp -r -p'              "restore keeps the newer of the two checkpoint copies"

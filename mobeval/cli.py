@@ -81,33 +81,124 @@ def _context(cfg):
 
 def _resume_training(spec, cfg, only_missing):
     """Should this model be trained, and should it continue from an existing checkpoint?
+    -> (train it, file to continue from or None, "resume" | "extend" | None).
 
     A checkpoint written by an interrupted job holds the best epoch it reached, marked
     incomplete. Skipping it would quietly evaluate a half-trained model, so it is continued
     from instead - which is also what makes a re-submitted PBS job pick up where it left off.
+
+    `train: {continue: true}` carries a FINISHED training on to the config's `epochs` (see
+    `_continue_plan`), with or without --resume.
     """
     from .nn.common import checkpoint_status, last_epoch
     from .registry import checkpoint_path
     path = checkpoint_path(spec, cfg["output_dir"])
     status = checkpoint_status(path)
+    if (spec.get("train") or {}).get("continue"):
+        return _continue_plan(spec, cfg, path, status)
     if not only_missing or status == "missing":
-        return True, None
+        return True, None, None
     if status == "complete":
         log.info(f"{spec['name']}: checkpoint exists, skipping training")
-        return False, None
+        return False, None, None
     epoch = last_epoch(path)
     log.warning(f"{spec['name']}: {path.name} is from an interrupted run"
                 + (f" (best epoch {epoch})" if epoch else "")
                 + " - continuing training from those weights")
-    return True, str(path)
+    return True, str(path), "resume"
+
+
+def _snapshot_dirs(cfg) -> list:
+    """Where snapshots (train.save_every) can be: this run's output folder, the durable copy
+    mirrored during training, and $RESULTS_DIR/snapshots where PBS jobs stage them out."""
+    from . import layout
+    dirs = [Path(cfg["output_dir"]) / "snapshots"]
+    lay = layout.get()
+    if lay is not None and lay.persist_dir is not None:
+        dirs.append(Path(lay.persist_dir) / "snapshots")
+    if os.environ.get("RESULTS_DIR"):
+        dirs.append(Path(os.environ["RESULTS_DIR"]) / "snapshots")
+    return dirs
+
+
+def _continue_plan(spec, cfg, path, status):
+    """`train: {continue: true}` (or `continue: <snapshot file>`): carry a finished training on to
+    the config's `epochs`, from the weights of its last epoch - which only a snapshot holds, as the
+    checkpoint holds the best epoch's. Already there: nothing to do. No checkpoint: an ordinary
+    training from scratch.
+
+    A continued training that was itself interrupted (walltime) left a checkpoint marked
+    incomplete: it carries on from the newest snapshot when there is one at or after its best epoch
+    (fewer epochs trained again than from the best epoch), otherwise it resumes as `--resume` does -
+    with or without --resume, since retraining from scratch is never what `continue` means."""
+    from . import recipes
+    from . import snapshots as S
+    from .nn.common import TrainConfig
+    name, tr = spec["name"], spec.get("train") or {}
+    if status == "missing":
+        log.info(f"{name}: continue: no checkpoint yet at {path}, so it is trained from the start")
+        return True, None, None
+    epochs = tr.get("epochs")
+    if epochs is None and spec.get("recipe"):
+        epochs = recipes.get(spec["type"], spec["recipe"]).get("train", {}).get("epochs")
+    epochs = int(epochs if epochs is not None else TrainConfig().epochs)
+    history = S.read_history(path)
+    done = int(history[-1]["epoch"]) if history else 0
+    kept = S.kept_epoch(history)
+    if status == "partial":
+        found = {e: f for e, f in S.find_snapshots(name, _snapshot_dirs(cfg)).items()
+                 if kept is None or e >= kept}
+        if isinstance(tr["continue"], str) or not found:
+            log.warning(f"{name}: {path.name} is from an interrupted run (best epoch {kept}) - "
+                        f"continuing training from those weights")
+            return True, str(path), "resume"
+        at, source = max(found.items())
+        log.warning(f"{name}: continue: the last training stopped at epoch {done} (interrupted); "
+                    f"carrying on from the epoch-{at} snapshot to epoch {epochs}")
+        return True, str(source), "extend"
+    if done >= epochs:
+        log.info(f"{name}: continue: already trained for {done} epochs (train.epochs is {epochs}) - "
+                 f"raise train.epochs to train it further")
+        return False, None, None
+    if isinstance(tr["continue"], str):
+        source = Path(tr["continue"]).expanduser()
+        m = S.SNAPSHOT_RE.match(source.name)
+        if not source.is_file():
+            raise SystemExit(f"{name}: continue: {source} does not exist")
+        at = int(m.group(1)) if m else None
+    else:
+        found = S.find_snapshots(name, _snapshot_dirs(cfg))
+        if kept == done:                         # the kept weights ARE the last epoch's
+            found.setdefault(done, path)
+        if not found:
+            raise SystemExit(
+                f"{name}: continue: no snapshot of {name} in {', '.join(map(str, _snapshot_dirs(cfg)))}. "
+                f"Continuing needs the weights of the last epoch ({done}); the checkpoint holds those of the "
+                f"best one ({kept}). Train with train.save_every to keep them, or start a new training from the "
+                f"checkpoint under another name (train: {{init_from: model:{name}}}).")
+        at, source = max(found.items())
+    if at is not None and kept is not None and at < kept:
+        raise SystemExit(f"{name}: continue: the newest snapshot (epoch {at}) is older than the weights the "
+                         f"training kept (epoch {kept}); continuing from it would lose them")
+    if at is not None and at < done:
+        log.warning(f"{name}: continue: the newest snapshot is epoch {at} but the training ran {done} epochs - "
+                    f"epochs {at + 1}-{done} are trained again")
+    log.info(f"{name}: continue: from epoch {at if at is not None else '?'} ({source}) to epoch {epochs}")
+    return True, str(source), "extend"
 
 
 def cmd_train(cfg, names, ctx=None, only_missing=False):
     from .registry import TRAIN_METHOD, train_model
+    # decided (and logged) once, before the data is loaded: a model that cannot be continued stops
+    # the job at once, not after the preprocessing
+    plans = {m["name"]: _resume_training(m, cfg, only_missing) for m in _select(cfg, names)
+             if "train" in m and m["type"] in TRAIN_METHOD}
+    if ctx is None and not any(p[0] for p in plans.values()):
+        log.info("nothing to train")
+        return None
     ctx = ctx or _context(cfg)[1]
     rep = progress.get()
-    todo = [m for m in _select(cfg, names)
-            if "train" in m and m["type"] in TRAIN_METHOD and _resume_training(m, cfg, only_missing)[0]]
+    todo = [m for m in _select(cfg, names) if plans.get(m["name"], (False,))[0]]
     rep.set_plan(rep.state.get("steps_total", 0) + len(todo) if rep.active else len(todo))
     for m in _select(cfg, names):
         rep.model(m["name"], state="pending" if m in todo else "ready")
@@ -120,13 +211,14 @@ def cmd_train(cfg, names, ctx=None, only_missing=False):
             log.warning(f"NOT training {spec['name']}: {why}")
             progress.get().model(spec["name"], state="not trained", detail=why)
             continue
-        train_it, continue_from = _resume_training(spec, cfg, only_missing)
+        train_it, continue_from, mode = plans[spec["name"]]
         if not train_it:
             continue
         if continue_from:
-            # resume: True - the same run carries on (epoch count, schedule, optimizer), rather than
+            # resume / extend: the same run carries on (epoch count, schedule, optimizer), rather than
             # a new training that merely starts from those weights
-            spec = {**spec, "train": {**spec["train"], "init_from": continue_from, "resume": True}}
+            key = "resume" if mode == "resume" else "extend"
+            spec = {**spec, "train": {**spec["train"], "init_from": continue_from, key: True}}
         t0 = time.time()
         trained_any = True
         train_model(spec, ctx, cfg["output_dir"])

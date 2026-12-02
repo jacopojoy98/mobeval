@@ -40,6 +40,7 @@ check mobeval/cli.py                    "def _apply_test_set"   "several test se
 check mobeval/context.py               "def train_fingerprint" "checkpoints checked on the training side only"
 check jobs/submit_testsets.sh          "compare_testsets.pbs"  "one evaluation job per test file + comparison"
 check compare_testsets.py              "def fig_overview"      "test-set comparison (compare_testsets.py 70-71)"
+check mobeval/loaders.py               "def _resolve_overlap"  "shared trip ids: warn and carry on (on_split_overlap: warn)"
 check plot_fit.py                      "def fig_terms"         "training figures (plot_fit.py 22-24)"
 check jobs/env.sh                      'cp -r -u'              "jobs sharing RESULTS_DIR keep each other's checkpoints"
 check jobs/env.sh                      'cp -r -p'              "restore keeps the newer of the two checkpoint copies"

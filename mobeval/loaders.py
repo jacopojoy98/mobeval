@@ -61,10 +61,40 @@ def _split_overlap_report(df: pd.DataFrame, shared) -> str:
               f"(days rather than hours would mean ids are reused within a file too). Examples - {examples}")
 
 
+def _resolve_overlap(df: pd.DataFrame, shared) -> pd.DataFrame:
+    """on_split_overlap: warn. For each trajectory id found in several split files, every copy outside
+    train: dropped if its time span overlaps the training copy's (the same data would be scored after
+    being trained on), otherwise kept as a trip of its own, `<split>/<id>` (ids reused for different
+    trips, or one trip cut where the files meet - e.g. at midnight). Training ids are never changed, so
+    checkpoints trained on these files still match them."""
+    sub = df[df["traj_id"].isin(shared)]
+    span = sub.groupby(["traj_id", "split"])["t"].agg(["min", "max"])
+    tr = span.xs("train", level="split") if "train" in span.index.get_level_values("split") else span.iloc[:0]
+    drop, rename = set(), set()
+    for (tid, split), r in span.iterrows():
+        if split == "train":
+            continue
+        if tid in tr.index and r["min"] <= tr.at[tid, "max"] and tr.at[tid, "min"] <= r["max"]:
+            drop.add((tid, split))
+        else:
+            rename.add((tid, split))
+    key = pd.Series(list(zip(df["traj_id"], df["split"])), index=df.index)
+    gone = key.isin(drop)
+    moved = key.isin(rename)
+    df = df[~gone].copy()
+    moved = moved[~gone]
+    df.loc[moved, "traj_id"] = df.loc[moved, "split"].astype(str) + "/" + df.loc[moved, "traj_id"]
+    log.warning(f"carrying on: {len(rename):,} copies outside train kept as trips of their own (renamed "
+                f"<split>/<id>), {len(drop):,} dropped from val/test because they overlap their training copy "
+                f"in time ({int(gone.sum()):,} points); training trajectories unchanged. "
+                f"Set on_split_overlap: error to stop instead.")
+    return df
+
+
 def from_csv(path: Optional[str] = None, name: Optional[str] = None, time_col: str = "t",
              train_path: Optional[str] = None, test_path: Optional[str] = None, val_path: Optional[str] = None,
              query: Optional[str] = None, clean: Optional[dict] = None, keep_columns=(),
-             on_split_overlap: str = "error", **rename) -> MobilityDataset:
+             on_split_overlap: str = "warn", **rename) -> MobilityDataset:
     """CSV/Parquet GPS table(s) -> MobilityDataset.
 
     path                     one file (mobeval splits it), OR
@@ -77,10 +107,14 @@ def from_csv(path: Optional[str] = None, name: Optional[str] = None, time_col: s
     clean                    optional clean_points() arguments, e.g. {max_speed_mps: 70}; {} = defaults
     keep_columns             extra original columns to keep (after renaming)
     on_split_overlap         what to do when a trajectory id (user + traj_id) occurs in more than one
-                             split file. "error" (default) stops and reports what the overlap looks
-                             like. "drop_from_eval": the files share the same trips - they are kept in
-                             train and removed from val/test. "separate": the ids are merely reused for
-                             different trips - each split's trips get their own id.
+                             split file. "warn" (default) logs what the overlap looks like and carries
+                             on, trip by trip (see _resolve_overlap): a val/test copy that overlaps its
+                             training copy in time is the same data and is dropped from val/test; one
+                             that does not (an id reused, or a trip cut at the files' boundary) is kept
+                             under its own id. Training ids never change. "error" stops with the same
+                             report. "drop_from_eval": every shared trip is kept in train and removed
+                             from val/test. "separate": the ids are merely reused for different trips -
+                             every trip gets its split as a prefix (this renames training trips too).
     """
     from .data import clean_points
     files = {"all": path} if path else {k: v for k, v in (("train", train_path), ("val", val_path), ("test", test_path)) if v}
@@ -118,7 +152,10 @@ def from_csv(path: Optional[str] = None, name: Optional[str] = None, time_col: s
             shared = per_traj.index[per_traj > 1]
             if on_split_overlap == "error":
                 raise ValueError(_split_overlap_report(df, shared))
-            if on_split_overlap == "drop_from_eval":
+            if on_split_overlap == "warn":
+                log.warning(_split_overlap_report(df, shared))
+                df = _resolve_overlap(df, shared)
+            elif on_split_overlap == "drop_from_eval":
                 drop = df["traj_id"].isin(shared) & df["split"].ne("train")
                 log.warning(f"{len(shared):,} trajectories occur in more than one split file: removed from "
                             f"val/test ({int(drop.sum()):,} points), kept in train")
@@ -128,7 +165,7 @@ def from_csv(path: Optional[str] = None, name: Optional[str] = None, time_col: s
                             f"different trips (ids prefixed with the split)")
                 df["traj_id"] = df["split"].astype(str) + "/" + df["traj_id"]
             else:
-                raise ValueError("on_split_overlap must be 'error', 'drop_from_eval' or 'separate'")
+                raise ValueError("on_split_overlap must be 'warn', 'error', 'drop_from_eval' or 'separate'")
     if clean is not None:
         df = clean_points(df, **clean)
     return MobilityDataset(df, name or Path(path or train_path).stem)

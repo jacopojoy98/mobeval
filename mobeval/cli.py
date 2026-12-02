@@ -84,8 +84,10 @@ def _context(cfg):
     ctx = pipe.prepare(load_dataset(d))
     if test_name:
         ctx.test_set = test_name
-        if reference and Path(reference).resolve() != Path(d["test_path"]).resolve():
-            ctx.reference_test_ids = lambda: _test_ids(d, reference)
+    # the test file the checkpoints were trained next to, when another one is scored: from --test-path,
+    # or written in the config by hand (dataset.reference_test_path) after editing test_path there
+    if reference and d.get("test_path") and Path(reference).resolve() != Path(d["test_path"]).resolve():
+        ctx.reference_test_ids = lambda: _test_ids(d, reference)
     return pipe, ctx
 
 
@@ -93,7 +95,7 @@ def _test_ids(dataset_cfg, path):
     """The trajectory ids a test file yields under this config's loading and preprocessing (which act
     trajectory by trajectory, so a file read on its own gives the ids it had next to the training file)."""
     from .config import load_dataset
-    if dataset_cfg.get("on_split_overlap", "error") == "separate":
+    if dataset_cfg.get("on_split_overlap", "warn") == "separate":
         log.warning("on_split_overlap: separate renames trajectories by split, so checkpoints from before "
                     "train_split_fingerprint cannot be matched to another test set")
     alone = {**dataset_cfg, "path": path, "train_path": None, "test_path": None, "val_path": None}

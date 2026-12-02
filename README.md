@@ -355,8 +355,15 @@ CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml RESULTS_DIR=$HOME/resul
   same cells.
 - **No training-side re-evaluation.** `train_eval` is off for these runs, since the training side is
   the same each time. `--train-eval` turns it back on.
-- **Contamination check.** A test file that contains training trips stops with the usual overlap
-  report (`on_split_overlap`).
+- **Trips shared with the training file.** By default (`on_split_overlap: warn`) the loader logs
+  what the overlap looks like and carries on, trip by trip. A test copy that overlaps its training
+  copy in time is the same data, so it is dropped from the test set. One that does not (an id reused
+  for another trip, or a trip cut where the files meet, e.g. at midnight) is kept under its own id,
+  `test/<id>`. Training ids never change, so the checkpoints still match.
+  `on_split_overlap: error` stops instead.
+- **A test file set in the config by hand.** If you change `test_path` in the YAML instead of
+  using `--test-path`, add `reference_test_path:` with the original test file to the `dataset:`
+  section. Checkpoints from before `train_split_fingerprint` are then still recognised.
 - **Checkpoint check.** A checkpoint must come from the same training data.
   - New checkpoints record a fingerprint of the training side only (`train_split_fingerprint`).
   - Older ones are checked against the config's own test file, which is read once for that.

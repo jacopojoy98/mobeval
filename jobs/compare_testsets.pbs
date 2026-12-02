@@ -1,0 +1,38 @@
+#!/bin/bash
+#PBS -N mobeval_testsets
+#PBS -q q07daneel
+#PBS -l select=1:ncpus=2:mem=16gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+# Compare the test-set evaluations of one training (CPU only, a few minutes):
+#   qsub -v RESULTS_DIR=$HOME/results/MilanDataset_LongTrain jobs/compare_testsets.pbs
+# Submitted automatically, after the evaluations, by jobs/submit_testsets.sh. It reads each test
+# set's newest run (runs/*-test-*) and writes $RESULTS_DIR/testsets/: report.md, the tables and
+# the figures (70_*, 71_*).
+
+cd "$PBS_O_WORKDIR"
+source jobs/env.sh
+setup_env
+
+# the runs' tables, copied to scratch; nothing else is needed
+mkdir -p "$SCRATCH/results/runs"
+for base in "$RESULTS_DIR/runs" "$RESULTS_DIR/latest/runs"; do
+    [ -d "$base" ] || continue
+    for d in "$base"/*-test-*/; do
+        [ -f "$d/leaderboard.csv" ] || continue
+        dst="$SCRATCH/results/runs/$(basename "$d")"
+        mkdir -p "$dst"
+        cp -p -u "$d/leaderboard.csv" "$dst/"
+        [ -f "$d/run_info.json" ] && cp -p -u "$d/run_info.json" "$dst/"
+    done
+done
+
+status=0
+python compare_testsets.py "$SCRATCH/results" --out "$SCRATCH/results/testsets" || status=$?
+if [ -d "$SCRATCH/results/testsets" ]; then
+    mkdir -p "$RESULTS_DIR/testsets"
+    cp -r "$SCRATCH/results/testsets/." "$RESULTS_DIR/testsets/"
+fi
+case "$SCRATCH" in /scratch/"$USER"/mobeval/?*) rm -rf "$SCRATCH" 2>/dev/null || true;; esac
+echo "comparison: $RESULTS_DIR/testsets/report.md"
+exit $status

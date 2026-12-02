@@ -30,6 +30,10 @@ class EvalConfig:
     window_stride: Optional[int] = None
     max_gap_s: float = 300.0
     grid_cell_m: float = 500.0
+    # Where the square grid's extent comes from: "all" (every split, the default) or "train". Several
+    # test sets of one training are scored on the "train" grid (set automatically by --test-path),
+    # so the cells - and with them every location metric - are the same for all of them.
+    grid_from: str = "all"
     # "h3" makes the shared location label space H3 cells (TrajGPT's evaluation uses resolution 7)
     grid_backend: str = "square"
     grid_h3_resolution: int = 7
@@ -144,8 +148,11 @@ class EvalContext:
         needs_visits = cfg.tasks is None or bool(VISIT_TASKS & set(cfg.tasks))
         all_sp = (self.detect_staypoints(dataset) if needs_visits else
                   pd.DataFrame(columns=["user_id", "traj_id", "lat", "lon", "t_arrive", "t_leave"]))
+        if cfg.grid_from not in ("all", "train"):
+            raise ValueError("grid_from must be 'all' or 'train'")
         if cfg.grid_backend == "square":
-            self.grid = SpatialGrid.from_dataset(dataset, cfg.grid_cell_m)
+            self.grid = SpatialGrid.from_dataset(self.splits["train"] if cfg.grid_from == "train" else dataset,
+                                                 cfg.grid_cell_m)
         elif cfg.grid_backend == "h3":
             from .data import H3Grid
             self.grid = H3Grid.from_dataset(dataset, cfg.grid_h3_resolution, all_sp)
@@ -168,6 +175,12 @@ class EvalContext:
             except ValueError:
                 pass
         self.cache: Dict = {}
+        self.test_set: Optional[str] = None          # named test set (mobeval evaluate --test-path)
+        # When the scored test set is not the one the models were trained next to: a function that
+        # returns the trajectory ids of that original test split, so checkpoints written before
+        # `train_split_fingerprint` existed can still be checked (see reference_fingerprints).
+        self.reference_test_ids = None
+        self._reference_fps = None
         self.emitted_baselines = set()
         self.latency = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))   # model -> capability -> [sec, n]
         self.skipped, self.errors = [], []
@@ -182,23 +195,44 @@ class EvalContext:
             return detect_staypoints(ds, c.staypoint_dist_m, c.staypoint_time_s)
         raise ValueError("staypoint_method must be 'points' or 'trips'")
 
-    @property
-    def fingerprint(self) -> str:
-        """Hash of the split assignment (which trajectories are train/val/test) + view parameters."""
+    def split_fingerprint(self, splits=("train", "val", "test"), test_ids=None) -> str:
+        """Hash of the split assignment (which trajectories are in each of `splits`) + view parameters.
+        `test_ids` replaces the test split's trajectories (a fingerprint as it was for another test set)."""
         import hashlib
         h = hashlib.sha1()
-        for name in ("train", "val", "test"):
+        for name in splits:
             h.update(name.encode())
-            h.update("|".join(map(str, sorted(self.splits[name].points.traj_id.unique()))).encode())
+            ids = test_ids if (name == "test" and test_ids is not None) else self.splits[name].points.traj_id.unique()
+            h.update("|".join(map(str, sorted(ids))).encode())
         c = self.cfg
         h.update(repr((c.split_by, tuple(c.split_ratios), c.split_seed, c.window_length, c.max_gap_s,
                        c.staypoint_dist_m, c.staypoint_time_s, c.visit_context, c.staypoint_method)).encode())
         return h.hexdigest()[:16]
 
+    @property
+    def fingerprint(self) -> str:
+        """Hash of the split assignment (which trajectories are train/val/test) + view parameters."""
+        return self.split_fingerprint()
+
+    @property
+    def train_fingerprint(self) -> str:
+        """The same for the training side only (train + val): unchanged whichever test set is scored."""
+        return self.split_fingerprint(("train", "val"))
+
+    def reference_fingerprints(self) -> set:
+        """The full fingerprint(s) this context had with its ORIGINAL test split, when a different test
+        set is being scored (computed once, on first use)."""
+        if self._reference_fps is None:
+            self._reference_fps = set()
+            if self.reference_test_ids is not None:
+                self._reference_fps.add(self.split_fingerprint(test_ids=self.reference_test_ids()))
+        return self._reference_fps
+
     def provenance(self, **extra) -> dict:
         import datetime
         rec = getattr(self, "active_recipe", None)
-        return {"train_fingerprint": self.fingerprint, "dataset": self.dataset_name,
+        return {"train_fingerprint": self.fingerprint, "train_split_fingerprint": self.train_fingerprint,
+                "dataset": self.dataset_name,
                 "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
                 **({"recipe": rec} if rec else {}),
                 **{k: v for k, v in extra.items() if v is not None}}
@@ -301,7 +335,9 @@ class EvalContext:
         return out
 
     def summary(self) -> str:
-        lines = [f"dataset={self.dataset_name} split_by={self.cfg.split_by} grid={self.grid.describe()}"]
+        lines = [f"dataset={self.dataset_name} split_by={self.cfg.split_by} grid={self.grid.describe()}"
+                 + (f" (extent from {self.cfg.grid_from})" if self.cfg.grid_from != "all" else "")
+                 + (f" test set={self.test_set}" if self.test_set else "")]
         for s in ("train", "val", "test"):
             lines.append(f"  {s:5s}: users={self.splits[s].points.user_id.nunique():5d} points={len(self.splits[s].points):7d} "
                          f"windows={len(self.windows[s]) if s in self.windows else 0:6d} "

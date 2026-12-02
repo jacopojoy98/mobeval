@@ -11,6 +11,11 @@
 # Results are written after every task, into $RESULTS_DIR/runs/<run_id>/, so a crash keeps
 # whatever had finished. To carry on from an interrupted evaluation instead of redoing it:
 #   qsub -v RESUME=latest jobs/evaluate.pbs        (or RESUME=<run_id> for a specific one)
+#
+# Another test file of the same training (same columns as the config's test_path):
+#   qsub -v CONFIG=...,RESULTS_DIR=...,TEST_FILE=/home/jcolombini/data/Test/test_A.csv jobs/evaluate.pbs
+# Its run is <run_id>-test-test_A; RESUME=latest then carries on that test set's own latest run.
+# Every file of a folder, plus a comparison of them all: bash jobs/submit_testsets.sh
 
 cd "$PBS_O_WORKDIR"
 source jobs/env.sh
@@ -18,9 +23,18 @@ setup_env
 stage_in
 restore_checkpoints
 
+# TEST_FILE: read from its own scratch copy, like the config's data files
+if [ -n "${TEST_FILE:-}" ]; then
+    [ -f "$TEST_FILE" ] || { echo "TEST_FILE=$TEST_FILE does not exist"; exit 2; }
+    mkdir -p "$SCRATCH/data/testsets"
+    cp "$TEST_FILE" "$SCRATCH/data/testsets/"
+    TEST_COPY="$SCRATCH/data/testsets/$(basename "$TEST_FILE")"
+fi
+
 status=0
 run_mobeval evaluate --config "$SCRATCH/config.yaml" --device cuda -v \
-    ${MODELS:+--models ${MODELS//:/ }} ${RESUME:+--resume "$RESUME"} || status=$?
+    ${MODELS:+--models ${MODELS//:/ }} ${RESUME:+--resume "$RESUME"} \
+    ${TEST_FILE:+--test-path "$TEST_COPY"} ${TEST_NAME:+--test-name "$TEST_NAME"} || status=$?
 
 #run_mobeval evaluate --config "$SCRATCH/config.yaml" --device cuda -v \
 #    ${RESUME:+--resume "$RESUME"} || status=$?

@@ -74,9 +74,60 @@ def _select(cfg, names):
 def _context(cfg):
     from .config import eval_config, load_dataset
     from .runner import EvaluationPipeline
-    pipe = EvaluationPipeline(eval_config(cfg["eval"]))
-    ctx = pipe.prepare(load_dataset(cfg["dataset"]))
+    d = dict(cfg["dataset"])
+    test_name, reference = d.pop("test_name", None), d.pop("reference_test_path", None)
+    ecfg = dict(cfg["eval"])
+    if test_name:
+        d.setdefault("name", test_name)              # records carry the test set's name
+        ecfg.setdefault("grid_from", "train")        # every test set of this training on the same cells
+    pipe = EvaluationPipeline(eval_config(ecfg))
+    ctx = pipe.prepare(load_dataset(d))
+    if test_name:
+        ctx.test_set = test_name
+        if reference and Path(reference).resolve() != Path(d["test_path"]).resolve():
+            ctx.reference_test_ids = lambda: _test_ids(d, reference)
     return pipe, ctx
+
+
+def _test_ids(dataset_cfg, path):
+    """The trajectory ids a test file yields under this config's loading and preprocessing (which act
+    trajectory by trajectory, so a file read on its own gives the ids it had next to the training file)."""
+    from .config import load_dataset
+    if dataset_cfg.get("on_split_overlap", "error") == "separate":
+        log.warning("on_split_overlap: separate renames trajectories by split, so checkpoints from before "
+                    "train_split_fingerprint cannot be matched to another test set")
+    alone = {**dataset_cfg, "path": path, "train_path": None, "test_path": None, "val_path": None}
+    return load_dataset(alone).points.traj_id.unique()
+
+
+def _apply_test_set(cfg, test_path, test_name=None, train_eval=False):
+    """`--test-path FILE`: score FILE in place of the config's test file, as test set `test_name`
+    (default: the file name). The training side is unchanged; the config's own test file is kept as
+    the reference that older checkpoints are checked against."""
+    d = cfg["dataset"]
+    if d.get("loader", "csv") != "csv" or not d.get("test_path"):
+        raise SystemExit("--test-path needs a csv dataset with train_path and test_path")
+    if not Path(test_path).is_file():
+        raise SystemExit(f"--test-path {test_path}: no such file")
+    d.setdefault("reference_test_path", d["test_path"])
+    d["test_path"] = str(test_path)
+    d["test_name"] = test_name or Path(test_path).stem
+    # the training side is the same for every test set: scoring it again each time would only repeat it
+    cfg["eval"]["train_eval"] = bool(train_eval)
+    return cfg
+
+
+def test_set_slug(name: str) -> str:
+    import re
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("_") or "test"
+
+
+def _run_label(args) -> str:
+    """The command's name in run ids: `test-<name>` for a named test set, so its runs can be told
+    apart (and resumed) among the runs sharing one results folder."""
+    if args.command == "evaluate" and getattr(args, "test_path", None):
+        return "test-" + test_set_slug(args.test_name or Path(args.test_path).stem)
+    return args.command
 
 
 def _resume_training(spec, cfg, only_missing):
@@ -253,8 +304,16 @@ def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
     family_summary(store.to_frame()).to_csv(out / "family_summary.csv")
     progress.get().set_phase("writing report")
     (out / "report.md").write_text(markdown_report(store, ctx, cfg.get("title", f"Evaluation on {ctx.dataset_name}")))
+    test_set = None
+    if ctx.test_set:
+        test_set = {"name": ctx.test_set, "path": cfg["dataset"].get("test_path"),
+                    "reference_test_path": cfg["dataset"].get("reference_test_path"),
+                    "grid": ctx.grid.describe(), "grid_bounds": list(getattr(ctx.grid, "bounds", ()) or ()),
+                    "train_fingerprint": ctx.train_fingerprint,
+                    "test_users": int(ctx.splits["test"].points.user_id.nunique()),
+                    "test_trajectories": int(ctx.splits["test"].points.traj_id.nunique())}
     (out / "run_info.json").write_text(json.dumps({"fingerprint": ctx.fingerprint, "config": cfg,
-                                                   "run_id": lay.run_id if lay else None,
+                                                   "run_id": lay.run_id if lay else None, "test_set": test_set,
                                                    "errors": [e[:3] for e in ctx.errors], "skipped": ctx.skipped},
                                                   indent=2, default=str))
     extra = _train_eval(cfg, names, pipe, ctx, adapters, store, out, resume, lay) if ctx.cfg.train_eval else []
@@ -622,6 +681,10 @@ def main(argv=None):
     n.add_argument("--tasks", nargs="*", help="snapshots: only these tasks (default: eval.tasks, without efficiency)")
     n.add_argument("--train-eval", action="store_true",
                    help="snapshots: also score each snapshot on a sample of the training data (eval.train_eval)")
+    t = ap.add_argument_group("test sets (evaluate one of several test files of the same training)")
+    t.add_argument("--test-path", help="evaluate: score this csv file in place of dataset.test_path (same columns); "
+                                       "run once per file of a folder: jobs/submit_testsets.sh")
+    t.add_argument("--test-name", help="evaluate: the test set's name in results and run ids (default: file name)")
     s = ap.add_argument_group("status")
     s.add_argument("--watch", type=float, nargs="?", const=10.0, help="refresh every N seconds (default 10)")
     s.add_argument("--events", type=int, default=0, help="also show the last N events of the newest run")
@@ -650,7 +713,7 @@ def main(argv=None):
     # a failure while loading the config still leaves a visible "failed" run rather than nothing.
     early = getattr(args, "progress_dir", None) or os.environ.get("MOBEVAL_PROGRESS_DIR")
     if early and args.command in RUN_COMMANDS:
-        ensure_progress(early, args.command, {"config_path": args.config})
+        ensure_progress(early, _run_label(args), {"config_path": args.config})
         progress.get().set_phase("loading config")
     try:
         cfg = _load_cfg(args, ap)
@@ -674,8 +737,9 @@ def main(argv=None):
         print(layout.from_config(cfg, "info", persist_dir=args.persist_dir).describe())
         return 0
 
-    rep = ensure_progress(progress_dir(cfg, args), args.command,
-                          {"config_path": args.config, "output_dir": cfg["output_dir"]})
+    rep = ensure_progress(progress_dir(cfg, args), _run_label(args),
+                          {"config_path": args.config, "output_dir": cfg["output_dir"],
+                           **({"test_set": cfg["dataset"]["test_name"]} if cfg["dataset"].get("test_name") else {})})
     lay = _setup_layout(cfg, args, rep)
     log.info(f"progress: {rep.status_path if rep.active else 'disabled'}")
     log.info("\n" + lay.describe())
@@ -735,25 +799,32 @@ def _install_signal_handlers():
             pass
 
 
+def resumable_runs(previous, command: str, label: str) -> list:
+    """The earlier runs `--resume latest` may continue: never a run of another kind - a snapshot
+    sweep continues its own runs, a test set its own, an ordinary evaluation neither of those."""
+    if command == "snapshots" or label.startswith("test-"):
+        return [d for d in previous if Path(d).name.endswith(f"-{label}")]
+    return [d for d in previous if not Path(d).name.endswith("-snapshots") and "-test-" not in Path(d).name]
+
+
 def _setup_layout(cfg, args, rep):
     """Decide where this run writes, and make a resumed run reuse the earlier directory."""
     from . import layout
     resume_dir = None
+    label = _run_label(args)
     if args.resume:
-        probe = layout.from_config(cfg, args.command, run_id=rep.run_id if rep.active else None,
+        probe = layout.from_config(cfg, label, run_id=rep.run_id if rep.active else None,
                                    persist_dir=args.persist_dir)
         if args.resume is not True and str(args.resume) != "latest":
             resume_dir = probe.output_dir / layout.RUNS / str(args.resume)
             if not resume_dir.is_dir():
                 raise SystemExit(f"--resume {args.resume}: no such run directory {resume_dir}")
         else:
-            previous = probe.previous_runs()
-            if args.command == "snapshots":           # never continue an ordinary evaluation's run
-                previous = [d for d in previous if d.name.endswith("-snapshots")]
+            previous = resumable_runs(probe.previous_runs(), args.command, label)
             resume_dir = previous[-1] if previous else None
             if resume_dir is None:
                 log.info("--resume: no previous run found, starting a fresh one")
-    lay = layout.from_config(cfg, args.command, run_id=rep.run_id if rep.active else None,
+    lay = layout.from_config(cfg, label, run_id=rep.run_id if rep.active else None,
                              persist_dir=args.persist_dir, resume_dir=resume_dir)
     layout.activate(lay).create()
     lay.restore_checkpoints()                  # reuse weights an earlier job already mirrored home
@@ -772,6 +843,10 @@ def _load_cfg(args, ap):
             ap.error("--config is required")
         from .config import load_config
         cfg = load_config(args.config)
+    if getattr(args, "test_path", None):
+        if args.command != "evaluate":
+            ap.error("--test-path is for `mobeval evaluate` (models are trained on the config's own data)")
+        _apply_test_set(cfg, args.test_path, args.test_name, args.train_eval)
     if args.out:
         cfg["output_dir"] = args.out
     if args.device:

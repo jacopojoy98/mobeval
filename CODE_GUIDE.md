@@ -67,6 +67,12 @@ user-aware (`UserPriors`, `UserValuePrior`). Location distributions are handled 
 (`Sparse`: exact on each sample's top cells, popularity elsewhere) whose ranks and likelihoods are
 computed exactly over the whole grid (`pooled_metrics`).
 
+Several test sets for one training: `evaluate --test-path FILE` (`cli._apply_test_set`) replaces
+the config's test file and names the run `<run_id>-test-<name>`; the grid then comes from the train
+split (`eval.grid_from`). Checkpoints carry `train_split_fingerprint` (train + val only); older ones
+are matched through `EvalContext.reference_fingerprints()`, the fingerprint the context would have
+with the config's own test file. `compare_testsets.py` gathers the runs.
+
 Training carries on in three ways, all through `fit` in `nn/common.py`: an interrupted run resumes
 from its interim checkpoint (`resuming`, `mobeval train --resume`); a finished run is continued for
 more epochs from its last-epoch snapshot (`extending`, `train: {continue: true}`, decided in

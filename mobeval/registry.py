@@ -168,16 +168,27 @@ def load_model(spec: dict, ctx=None, output_dir=".", check_provenance: str = "er
         if not path.exists():
             raise FileNotFoundError(f"{spec['name']}: checkpoint {path} not found - run `mobeval train` first")
         ad = cls.from_checkpoint(str(path), **spec.get("adapter", {}), **common)
-        fp = getattr(ad, "provenance", {}).get("train_fingerprint")
+        prov = getattr(ad, "provenance", {}) or {}
+        fp = prov.get("train_fingerprint")
         if ctx is not None and check_provenance != "off" and not spec.get("external_pretraining", False):
             if fp is None:
                 msg = (f"{spec['name']}: checkpoint has no split fingerprint (trained outside mobeval?). Make sure its "
                        f"training data does not overlap the test split, then set external_pretraining: true.")
-            elif fp != ctx.fingerprint:
+            elif fp == ctx.fingerprint:
+                msg = None
+            elif prov.get("train_split_fingerprint") == ctx.train_fingerprint:
+                # same training data; another test set (the loader has already checked that no test
+                # trajectory is also a training one)
+                msg = None
+            elif fp in ctx.reference_fingerprints():
+                # a checkpoint from before train_split_fingerprint: it matches this context with the
+                # original test split, i.e. the training data are the same
+                log.info(f"{spec['name']}: trained on the same data, next to the original test set; scoring "
+                         f"test set {ctx.test_set}")
+                msg = None
+            else:
                 msg = (f"{spec['name']}: checkpoint was trained on a different split ({fp} != {ctx.fingerprint}); "
                        f"its training data may overlap this test set.")
-            else:
-                msg = None
             if msg:
                 if check_provenance == "error":
                     raise ProvenanceError(msg)

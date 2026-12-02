@@ -335,6 +335,53 @@ If you see that, check the split before trusting anything in the Location table.
 `tokenizer.cell_m` enlarges each region but does not help when the test area simply is not in
 the training data.
 
+## Several test sets for one training
+
+The trained models can be scored on any number of test files with the columns of the config's
+`test_path`. To score every file in a folder, with one evaluation job per file and then a short job
+that compares them all:
+
+```bash
+CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml RESULTS_DIR=$HOME/results/MilanDataset_LongTrain \
+    bash jobs/submit_testsets.sh /home/jcolombini/data/Test            # optional 2nd argument: "*.csv"
+# one file:   qsub -v CONFIG=...,RESULTS_DIR=...,TEST_FILE=/home/jcolombini/data/Test/test_A.csv jobs/evaluate.pbs
+# locally:    python -m mobeval evaluate --config exp.yaml --test-path Test/test_A.csv
+```
+
+- **Same training side.** Each test file replaces `test_path`, and everything on the training side
+  stays as it was: the training and validation splits, the baselines, the probes and the user
+  priors, all fitted on the same training data. Nothing is retrained.
+- **Same grid.** The location grid comes from the training data, so every test set is scored on the
+  same cells.
+- **No training-side re-evaluation.** `train_eval` is off for these runs, since the training side is
+  the same each time. `--train-eval` turns it back on.
+- **Contamination check.** A test file that contains training trips stops with the usual overlap
+  report (`on_split_overlap`).
+- **Checkpoint check.** A checkpoint must come from the same training data.
+  - New checkpoints record a fingerprint of the training side only (`train_split_fingerprint`).
+  - Older ones are checked against the config's own test file, which is read once for that.
+  - A checkpoint from other training data is still refused.
+- **Runs and resuming.** Each test set gets its own run, `runs/<run_id>-test-<file name>/`. The
+  records carry the test set's name (`dataset`), and `run_info.json` its size and grid.
+  `RESUME=latest` continues that test set's own newest run, and an ordinary `evaluate --resume`
+  never picks a test-set run.
+- **Queueing.** q07daneel runs two of your jobs at a time; `QUEUE=q02daneel` allows six. Extra jobs
+  wait in the queue. `MODELS=A:B` restricts every job to those models.
+
+The comparison (`jobs/compare_testsets.pbs`, queued after the evaluations; or
+`python compare_testsets.py $RESULTS_DIR` on your machine) writes `$RESULTS_DIR/testsets/`:
+
+| file | what it holds |
+|---|---|
+| `report.md` | the test sets (trips, users, which run each model's numbers come from), then per family a table of each task's headline metric: task · model × test set, with the gain over that test set's best baseline |
+| `testsets_leaderboard.csv` | every result of every test set, with `test_set` and `run_id` columns |
+| `testsets_headline.csv` | the headline metrics, wide: one column per test set |
+| `70_testsets_overview` | each model's median gain over the best baseline, per family (rows) and test set (columns) |
+| `71_testsets_<family>` | a panel per task, a row per test set: each model's value with its 95% interval, next to that test set's best baseline |
+
+When a test set has several runs (a model evaluated again on its own, or models split across jobs),
+each model's numbers come from the newest run that evaluated it.
+
 ## If the job is killed (exit 137)
 
 `Killed` with no traceback is the memory limit, not a crash — the process is SIGKILLed, so

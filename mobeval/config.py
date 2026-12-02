@@ -109,7 +109,8 @@ def load_dataset(d: dict):
     from .data import synthetic_dataset
     from . import loaders as L
     kind = d.get("loader", "csv")
-    kw = {k: v for k, v in d.items() if k not in ("loader", "path", "prepare")}
+    # test_name / reference_test_path describe a named test set (mobeval evaluate --test-path)
+    kw = {k: v for k, v in d.items() if k not in ("loader", "path", "prepare", "test_name", "reference_test_path")}
     readers = {"geolife": L.load_geolife, "worldtrace": L.load_worldtrace, "porto": L.load_porto,
                "transfertraj_h5": L.load_transfertraj_h5}
     if kind in readers:

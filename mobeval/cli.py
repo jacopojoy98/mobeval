@@ -344,7 +344,10 @@ def cmd_snapshots(cfg, args, resume=False):
         layout.mirror(out / name)
 
     # efficiency is the same for every snapshot; sample maps of every snapshot would be noise
-    ecfg = {**cfg["eval"], "tasks": tasks, "visualize_samples": 0, "train_eval": bool(args.train_eval)}
+    # given_user off: the sweep compares a model's epochs, and the `|given:user` rows would only add
+    # panels whose model part is the same question again
+    ecfg = {**cfg["eval"], "tasks": tasks, "visualize_samples": 0, "train_eval": bool(args.train_eval),
+            "given_user": False}
     scfg = {**cfg, "eval": ecfg, "models": specs}
     pipe, ctx = _context(scfg)
     view = ctx.split_view(split) if split != "test" else ctx

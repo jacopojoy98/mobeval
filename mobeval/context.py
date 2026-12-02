@@ -80,6 +80,13 @@ class EvalConfig:
     # Also score travel time given the target location, and duration given location + arrival:
     # the teacher-forced conditions of TrajGPT's own P(+-t) evaluation (see PAPER_REVEAL).
     continuous_paper_conditioning: bool = True
+    # `|given:user` variants of next location and of the time targets: every predictor is also told
+    # who the user is (that user's TRAINING visits). Models get it by pooling their predictive
+    # distribution with the user's prior, weights fitted on validation; the baselines reported there
+    # are user-aware too (user_history, user_markov1, ..._+user). See mobeval/userinfo.py.
+    given_user: bool = True
+    given_user_top_cells: int = 1000            # each location distribution is kept exactly on its top cells
+    given_user_fit_samples: Optional[int] = 2000   # validation samples the pooling weights are fitted on
     # gaps between consecutive staypoints longer than this are missing data (phone off, overnight), not travel;
     # they are excluded from the travel-time task for every model and baseline (TrajGPT uses the same 4 h rule)
     travel_time_max_h: Optional[float] = 4.0

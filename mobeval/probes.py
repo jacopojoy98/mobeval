@@ -93,7 +93,7 @@ def _linear_softmax(X, y, Xte, n_classes, seed, device, epochs) -> np.ndarray:
 # ------------------------------------------------------------------ continuous
 def continuous_probe(train_emb: np.ndarray, train_y_min: np.ndarray, test_emb: np.ndarray,
                      val_emb: Optional[np.ndarray] = None, val_y_min: Optional[np.ndarray] = None,
-                     alpha: float = 1.0):
+                     alpha: float = 1.0, extra=None):
     """Ridge regression on log(minutes), returning a log-normal predictive distribution.
 
     The pipeline scores continuous targets with CRPS, NLL and PIT, so a bare point estimate
@@ -101,7 +101,8 @@ def continuous_probe(train_emb: np.ndarray, train_y_min: np.ndarray, test_emb: n
     spread comes from the residuals on VALIDATION data - never on the data the metrics are
     computed on, and never on the ridge's own training residuals, which are optimistic.
 
-    Returns (point estimate in minutes, Mixture over log(minutes)).
+    Returns (point estimate in minutes, Mixture over log(minutes)); with `extra` (a list of
+    embedding arrays), also the same pair for each of them, from the same fitted probe.
     """
     from .metrics.probabilistic import Mixture
     X, Xte = np.asarray(train_emb, float), np.asarray(test_emb, float)
@@ -139,6 +140,14 @@ def continuous_probe(train_emb: np.ndarray, train_y_min: np.ndarray, test_emb: n
         log.warning("continuous probe: residual spread is not finite; falling back to sigma=1")
         sigma = 1.0
     sigma = max(sigma, 1e-3)
+
+    def distribution(E):
+        m = predict(E) + bias
+        n = len(m)
+        return np.exp(m), Mixture(np.ones((n, 1)), m.reshape(n, 1), np.full((n, 1), sigma), space="log")
+
+    if extra is not None:
+        return (*distribution(Xte), [distribution(np.asarray(E, float)) for E in extra])
     m = predict(Xte) + bias
     n = len(m)
     mixture = Mixture(np.ones((n, 1)), m.reshape(n, 1), np.full((n, 1), sigma), space="log")

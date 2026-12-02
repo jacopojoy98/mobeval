@@ -168,6 +168,59 @@ some reconstruction models handle badly; positions that run outside twice the da
 clipped and the count is logged, so "the decoder diverged" stays distinguishable from "the model
 generates poorly".
 
+## Same information: telling every predictor who the user is
+
+In the plain tasks every predictor sees the same thing: the C visits before the target
+(`eval.visit_context`) and the training data.
+
+| predictor | uses |
+|---|---|
+| the models | the C context visits, plus what they learned in training |
+| `global_popular` | training popularity of each cell |
+| `markov1` | the last context visit, through transitions counted over **all** training users |
+| `user_frequent` | the cells of the C context visits, by count. Despite its name it does not know the user beyond those C visits |
+| `train_marginal` (time targets) | the training distribution of the value |
+
+The strongest classical predictors of next location *do* know the user: that person's habitual
+places and their own transitions. No model here takes a user id, so these predictors are never
+shown next to the plain rows. Instead, every next-location and time task gets a `|given:user`
+variant, in which every predictor, model or baseline, is also told who the user is, i.e. that
+user's visits in the training split:
+
+- **Next location** (`next_location|given:user`, `next_location/linear_probe|given:user`).
+  - The model's distribution is pooled with the user's history: `q ∝ p_model^w_model · p_user^w_user`.
+  - User-aware baselines: `user_history` (the user's training visits by cell) and `user_markov1` (the user's own transitions out of the last visit, backed off to their history).
+  - Like-for-like references: `markov1+user` and `user_frequent+user`, the classical predictors pooled with the user's history exactly as the models are.
+- **Time targets** (`continuous/duration|given:user`, `...|given:location+arrival+user`, ...).
+  - The model's distribution is multiplied by the user's log-normal (from that user's training values, shrunk towards the population when they are few) raised to `w_user`.
+  - Baselines: `user_marginal` and `train_marginal+user`.
+
+The weights are fitted on the **validation** split, then fixed for the scored samples.
+- **Location:** the trade-off `w_model : w_user`, which alone decides the ranking, is chosen for mean reciprocal rank; the overall sharpness is chosen for likelihood.
+- **Time:** `w_user` is chosen for CRPS.
+
+Nothing is retrained, so the model part is exactly the model's own output. The weights are reported in their own report section ("Given the user"), together with `user_coverage`, the share of samples whose user has training visits.
+- **`w_model` → 0:** the model adds nothing to what the user's history already says.
+- **`w_user` = 0:** the user's information does not help. The row then equals the plain one exactly.
+- **Comparing rows:** an exponent's effect depends on how sharp each distribution is, so compare the rows' metrics, not the exponents.
+
+```yaml
+eval:
+  given_user: true                 # default; false removes every |given:user row
+  given_user_top_cells: 1000       # each location distribution is kept exactly on its top cells
+  given_user_fit_samples: 2000     # validation samples the weights are fitted on
+```
+
+What to keep in mind:
+- **Pooling is a Bayesian update, not a rescue.** A model that is confidently wrong cannot be repaired by it: its weight simply goes to 0.
+- **Large grids.** On large grids each distribution is kept exactly on its 1000 most likely cells, with the rest of its mass spread by training popularity. Ranks and likelihoods are exact for that form over the whole grid.
+- **TrajGPT.** Its time mixtures are over the value itself, so they are converted to log minutes on a fine grid. When `w_user` > 0, mass below zero is dropped.
+- **Cost.** Native models are also run once on the validation sample (2000 by default).
+- **`train_eval`.** The scored training samples are left out of their own user prior.
+- **`mobeval snapshots`.** The sweep turns these rows off, since it compares a model's epochs.
+- **Figures.** `plot_results.py` draws these rows separately (`10b_location_given_user`, `11b_continuous_given_user`).
+- **Family summary.** It leaves them out, so it stays about the plain protocols.
+
 ## Representation-level tasks
 
 Two tasks score the embedding itself rather than a prediction head. Both are applicable to any

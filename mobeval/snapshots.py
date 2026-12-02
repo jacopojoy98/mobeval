@@ -373,6 +373,9 @@ def pretty_task(task: str, protocol: str = "native") -> str:
         s = f"recovery, last {s.split(':')[1]} points"
     elif s.startswith("recovery/keep_every:"):
         s = f"recovery, keep every {s.split(':')[1]}th point"
+    elif s.startswith("next_location|"):
+        given = [r[len("given:"):].replace("+", " + ") for r in s.split("|")[1:] if r.startswith("given:")]
+        s = "next location" + (f", given {given[0]}" if given else "")
     elif s.startswith("continuous/"):
         target, *rest = s[len("continuous/"):].split("|")
         given = [r[len("given:"):].replace("+", " + ") for r in rest if r.startswith("given:")]

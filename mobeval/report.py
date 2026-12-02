@@ -81,6 +81,9 @@ def family_summary(df: pd.DataFrame, clip: float = 1.0) -> pd.DataFrame:
     (baselines excluded). Skills are clipped to [-clip, clip] so one exploding
     ratio (baseline near perfect) cannot dominate; raw skills stay in the tables."""
     d = df[~df.model.str.startswith("baseline:") & df.skill.notna()].copy()
+    # `|given:user` rows answer another question (what the user's identity adds) against other
+    # baselines; mixed in, they would pull every model's location and time summary towards zero
+    d = d[~d.task.str.contains(r"(?:given:|\+)user\b", regex=True)]
     d = d[d.metric.map(lambda m: get_spec(m).skill in ("ratio", "bounded", "floor") and m.split(":")[0] in HEADLINE)]
     if d.empty:
         return pd.DataFrame()
@@ -122,13 +125,29 @@ def pareto_front(df: pd.DataFrame) -> pd.DataFrame:
 # different protocol (see paper_metrics.py and the "Paper metrics" section of the report).
 PAPER_MARK = {"exact": " ★", "near": " ☆"}
 
-TITLES = {"retrieval": "Trajectory retrieval (from embeddings)",
+TITLES = {"fusion": "Given the user: how the user's information was combined",
+          "retrieval": "Trajectory retrieval (from embeddings)",
           "identity": "User identification (from frozen embeddings)",
           "anomaly": "Anomaly detection (injected anomalies)"}
 
 # Printed under the section heading. These two families are the easiest in the whole report to
 # over-read, so the caveat travels with the numbers instead of living only in the docs.
 NOTES = {
+    "location": "Plain rows: every predictor has the same information - the C visits before the target "
+                "and the training data. **user_frequent** counts the cells of those C visits, **markov1** "
+                "looks at the last one through transitions counted over all training users. "
+                "`|given:user` rows: every predictor is also told who the user is, i.e. that user's visits "
+                "in the training split. Models get it by pooling their distribution with the user's history "
+                "(weights fitted on validation); **user_history**, **user_markov1** and the pooled "
+                "**markov1+user** / **user_frequent+user** are the baselines with the same information.",
+    "continuous": "`|given:user` rows: every predictor is also told who the user is. The model's distribution "
+                  "is multiplied by the user's log-normal (from that user's training values) to a power "
+                  "fitted on validation; **user_marginal** and **train_marginal+user** are the baselines with "
+                  "the same information.",
+    "fusion": "`w_model` / `w_user`: the pooling weights of the predictor and of the user's prior (location: "
+              "q ∝ p_model^w_model · p_user^w_user; time: the model's distribution is kept and the user's "
+              "log-normal enters with power w_user). A model whose w_model goes to 0 adds nothing to the "
+              "user's history. `user_coverage`: share of samples whose user has training visits.",
     "retrieval": "Each query's answer is its own window among `retrieval_db_size` test windows. "
                  "**odd_even** (every embedding model): query = odd-indexed points, database = even-indexed "
                  "points. **cross_modal** / **condition** (OmniTraj): query = the window's topology, road "

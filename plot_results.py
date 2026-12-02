@@ -51,18 +51,24 @@ PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4
 # One metric per family for the two summary figures.
 HEADLINE = {"recovery": ["ade_m"], "location": ["acc@1"], "continuous": ["crps_min"], "anomaly": ["roc_auc"],
             "generation": ["jsd"], "classification": ["macro_f1"], "identity": ["user_acc@1"],
-            "retrieval": ["mrr"]}
+            "retrieval": ["mrr"], "location_given_user": ["acc@1"], "continuous_given_user": ["crps_min"]}
 # Metrics drawn in each family's detail figure ("jsd" matches jsd:radius_of_gyration, ...).
 DETAIL = {"recovery": ["ade_m"], "location": ["acc@1", "acc@5", "acc@10", "median_dist_err_m"],
           "continuous": ["crps_min", "mae_min"], "anomaly": ["roc_auc"], "generation": ["jsd"],
           "classification": ["macro_f1", "accuracy"], "identity": ["user_acc@1", "user_macro_f1"],
           "retrieval": ["mrr", "hr@1", "cr@1"], "efficiency": ["n_parameters", "latency_ms_per_sample"]}
-FAMILY_ORDER = ["recovery", "location", "continuous", "classification", "identity", "anomaly", "retrieval",
-                "generation", "efficiency"]
+DETAIL["location_given_user"], DETAIL["continuous_given_user"] = DETAIL["location"], DETAIL["continuous"]
+FAMILY_ORDER = ["recovery", "location", "location_given_user", "continuous", "continuous_given_user",
+                "classification", "identity", "anomaly", "retrieval", "generation", "efficiency"]
+# `|given:user` tasks (every predictor also told who the user is) get figures of their own: their
+# baselines are the user-aware ones, and the two sets would otherwise share a panel layout.
+GIVEN_USER = r"(?:given:|\+)user\b"
 FAMILY_TITLE = {"recovery": "Trajectory recovery", "location": "Next-location prediction",
                 "continuous": "Travel time and stay duration", "classification": "Travel-mode classification",
                 "identity": "User identification", "anomaly": "Anomaly detection", "retrieval": "Trajectory retrieval",
-                "generation": "Generation: distance from the real distributions", "efficiency": "Size and speed"}
+                "generation": "Generation: distance from the real distributions", "efficiency": "Size and speed",
+                "location_given_user": "Next-location prediction, given the user",
+                "continuous_given_user": "Travel time and stay duration, given the user"}
 # Not competitors: the real-vs-real floor is the best any generator can reach, not a baseline to beat.
 NOT_A_BASELINE = {"real_noise_floor"}
 
@@ -90,6 +96,8 @@ def load(path) -> pd.DataFrame:
         if c not in df.columns:
             df[c] = np.nan
     df = df[np.isfinite(df.value)].copy()
+    given = df.task.str.contains(GIVEN_USER, regex=True)
+    df.loc[given, "family"] = df.loc[given, "family"].astype(str) + "_given_user"
     df["is_baseline"] = df.model.str.startswith("baseline:")
     df["name"] = df.model.str.replace("baseline:", "", regex=False)
     # native and probe results of one task share a panel: 'next_location/linear_probe' -> 'next_location'
@@ -124,6 +132,9 @@ def pretty_task(stem: str) -> str:
         return f"keep every {m.group(1)}th point"
     if s == "next_location":
         return "next location"
+    if s.startswith("next_location|"):
+        given = [r[len("given:"):].replace("+", " + ") for r in s.split("|")[1:] if r.startswith("given:")]
+        return "next location" + (f", given {given[0]}" if given else "")
     if s.startswith("continuous/"):
         target, *rest = s[len("continuous/"):].split("|")
         given = [r[len("given:"):].replace("+", " + ") for r in rest if r.startswith("given:")]
@@ -533,10 +544,11 @@ def fig_family(df, family, models, colors, out, formats, index):
         note.append("real_noise_floor = real data against real data, the best reachable")
     note.append("bars = 95% interval; the number is the best model's value")
     title = FAMILY_TITLE.get(family, family)
-    if one_task and pretty_task(panels[0][0]).lower() not in title.lower().replace("-", " "):
+    if (one_task and pretty_task(panels[0][0]).lower() not in title.lower().replace("-", " ")
+            and not family.endswith("_given_user")):                  # the title already says it
         title += f": {pretty_task(panels[0][0])}"
     header(fig, title, ";  ".join(note[:3]) + "." + ("\n" + ";  ".join(note[3:]) + "." if len(note) > 3 else ""))
-    save(fig, out, f"{index:02d}_{family}", formats)
+    save(fig, out, f"{index}_{family}", formats)
 
 
 # --------------------------------------------------------------------------- main
@@ -569,8 +581,11 @@ def main(argv=None):
         fig_heatmap(h, models, out, formats, a.against)
         fig_best(h, out, formats, a.against)
     fig_recovery_ratio(df, models, colors, out, formats)
-    for i, fam in enumerate([f for f in FAMILY_ORDER if f in set(df.family)], start=10):
-        fig_family(df, fam, models, colors, out, formats, i)
+    present = [f for f in FAMILY_ORDER if f in set(df.family)]
+    for i, fam in enumerate([f for f in present if not f.endswith("_given_user")], start=10):
+        fig_family(df, fam, models, colors, out, formats, f"{i:02d}")
+        if f"{fam}_given_user" in present:                  # 10b_location_given_user next to 10_location
+            fig_family(df, f"{fam}_given_user", models, colors, out, formats, f"{i:02d}b")
 
 
 if __name__ == "__main__":

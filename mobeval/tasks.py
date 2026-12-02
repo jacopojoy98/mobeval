@@ -89,6 +89,29 @@ def _no_visits(ctx, adapter, task) -> bool:
     return False
 
 
+def _fit_visits(ctx):
+    """The validation samples the `|given:user` weights are fitted on: a seeded subsample of the
+    validation visits. None when the scored samples ARE the validation split (`mobeval snapshots`)
+    or there is none - the weights are then cross-fitted on the scored samples instead.
+    -> (VisitBatch or None, row indices into ctx.visits["val"] or None)."""
+    key = "given_user_fit_rows"
+    if key not in ctx.cache:
+        val = ctx.visits.get("val")
+        if getattr(ctx, "eval_split", "test") == "val" or val is None or not len(val):
+            ctx.cache[key] = (None, None)
+        else:
+            m = ctx.cfg.given_user_fit_samples
+            idx = (np.arange(len(val)) if m is None or len(val) <= m else
+                   np.sort(np.random.default_rng(ctx.cfg.split_seed + 7).choice(len(val), m, replace=False)))
+            ctx.cache[key] = (val.take(idx), idx)
+    return ctx.cache[key]
+
+
+def _scored_are_training(ctx) -> bool:
+    """train_eval scores training samples: each one is then left out of its own user prior."""
+    return getattr(ctx, "eval_split", "test") == "train"
+
+
 class Task:
     name = "task"
     capability = ""
@@ -279,18 +302,31 @@ class NextLocationTask(Task):
     def applicable(self, adapter):
         return bool({NEXT_LOCATION, EMBEDDING} & adapter.capabilities)
 
+    @staticmethod
+    def _probe_outputs(adapter, ctx, grid):
+        """The location probe, fitted once per adapter: (test probabilities, validation probabilities
+        or None, candidate cells, training counts). The validation ones feed `|given:user`."""
+        key = ("loc_probe", _key(adapter))
+        if key not in ctx.cache:
+            from .probes import location_probe
+            cfg = ctx.cfg
+            emb = _context_embeddings(adapter, ctx)
+            tr_v = ctx.visits["train"]
+            with_val = cfg.given_user and "val" in emb
+            query = np.vstack([emb["test"], emb["val"]]) if with_val else emb["test"]
+            probs, cand, counts = location_probe(emb["train"], tr_v.tgt_cell, query, grid.n_cells,
+                                                 top_k=cfg.probe_top_k, seed=cfg.eval_seeds[0],
+                                                 device=str(getattr(adapter, "device", "auto")),
+                                                 max_train=cfg.probe_max_train)
+            n = len(emb["test"])
+            ctx.cache[key] = (probs[:n], probs[n:] if with_val else None, cand, counts)
+        return ctx.cache[key]
+
     def _probe_score(self, adapter, ctx, v, grid) -> Scores:
         """Linear probe over the most-visited training cells, on the frozen visit-context
         embedding. Metrics come out on the same shared grid as the native protocol."""
         from .metrics.classification import candidate_ranking_metrics
-        from .probes import location_probe
-        cfg = ctx.cfg
-        emb = _context_embeddings(adapter, ctx)
-        tr_v = ctx.visits["train"]
-        probs, cand, counts = location_probe(emb["train"], tr_v.tgt_cell, emb["test"], grid.n_cells,
-                                             top_k=cfg.probe_top_k, seed=cfg.eval_seeds[0],
-                                             device=str(getattr(adapter, "device", "auto")),
-                                             max_train=cfg.probe_max_train)
+        probs, _, cand, counts = self._probe_outputs(adapter, ctx, grid)
         rm = candidate_ranking_metrics(probs, cand, v.tgt_cell, counts, ks=(1, 5, 10, 20))
         # Reported, not just logged: acc@1 cannot exceed this, so a reader needs it next to the
         # number rather than buried in a job log they may never see.
@@ -303,13 +339,20 @@ class NextLocationTask(Task):
                  f"{cover:.1%} of test targets - that is this protocol's accuracy ceiling")
         return rm, {}
 
+    @staticmethod
+    def _location_baselines(ctx):
+        """Fitted once per context: its transition table is large, and `|given:user` needs it too."""
+        if "loc_baselines_fit" not in ctx.cache:
+            ctx.cache["loc_baselines_fit"] = B.LocationBaselines(ctx.visits["train"], ctx.grid.n_cells)
+        return ctx.cache["loc_baselines_fit"]
+
     def run(self, adapter, ctx):
         if _no_visits(ctx, adapter, self.name):
             return []
         v, grid, recs = ctx.visits["test"], ctx.grid, []
         seed = ctx.cfg.eval_seeds[0]                   # deterministic task: one pass
         if "loc_baselines" not in ctx.cache:
-            lb = B.LocationBaselines(ctx.visits["train"], grid.n_cells)
+            lb = self._location_baselines(ctx)
             ctx.cache["loc_baselines"] = {}
             for bn, fn in [("markov1", lb.markov1), ("user_frequent", lb.user_frequent),
                            ("global_popular", lb.global_popular)]:
@@ -317,14 +360,16 @@ class NextLocationTask(Task):
                 ctx.cache["loc_baselines"][bn] = self._score_chunked(
                     lambda sub, idx, _f=fn: _f(sub), v, grid, True)
         for protocol in ctx.cfg.location_protocols:
+            pred = None
             if protocol == "native" and NEXT_LOCATION in adapter.capabilities:
                 def _native():
                     adapter.prepare(self.name, ctx.visits.get("train"), ctx.visits.get("val"))
                     with ctx.timed(_key(adapter), self.capability, len(v)):
-                        pred = adapter.predict_location(TargetGuard.hide_visits(v), grid)
-                    pred.check()
-                    return self._model_scores(pred, v, grid)
-                scores = self.try_protocol(ctx, adapter, self.name, protocol, _native)
+                        p = adapter.predict_location(TargetGuard.hide_visits(v), grid)
+                    p.check()
+                    return p, self._model_scores(p, v, grid)
+                got = self.try_protocol(ctx, adapter, self.name, protocol, _native)
+                pred, scores = (None, None) if got is None else got
             elif protocol == "linear_probe" and EMBEDDING in adapter.capabilities:
                 scores = self.try_protocol(ctx, adapter, self.name, protocol,
                                            lambda: self._probe_score(adapter, ctx, v, grid))
@@ -335,7 +380,80 @@ class NextLocationTask(Task):
             task = "next_location" if protocol == "native" else f"next_location/{protocol}"
             recs += self.emit(ctx, adapter, task, len(v), scores, ctx.cache["loc_baselines"],
                               ["markov1", "user_frequent"], seed, protocol)
+            if ctx.cfg.given_user:
+                recs += self.try_protocol(ctx, adapter, self.name, f"{protocol}|given:user",
+                                          lambda: self._given_user(adapter, ctx, protocol, pred, scores)) or []
         return recs
+
+    # ------------------------------------------------------------------ |given:user
+    USER_BASELINES = ["user_frequent+user", "markov1+user", "user_markov1", "user_history"]
+
+    def _user_setup(self, ctx):
+        """Everything about `|given:user` that does not depend on the model, built once: the user
+        priors, the classical predictors in sparse form, and the user-aware baselines' scores."""
+        if "user_loc" in ctx.cache:
+            return ctx.cache["user_loc"]
+        from . import userinfo as U
+        cfg, grid, v, seed = ctx.cfg, ctx.grid, ctx.visits["test"], ctx.cfg.eval_seeds[0]
+        train = ctx.visits["train"]
+        lb = self._location_baselines(ctx)
+        pop = U.Popularity(lb.popularity)
+        priors = U.UserPriors(train, pop, cfg.given_user_top_cells)
+        own = _scored_are_training(ctx)
+        fit_v, _ = _fit_visits(ctx)
+        hist = priors.history(v, own)
+        hist_fit = None if fit_v is None else priors.history(fit_v)
+        cover = priors.has_history(v, own).astype(float)
+        base = {"user_history": U.score_pooled(hist, hist, v, pop, grid, 0.0, 1.0)}
+        umk = priors.markov(v, own)
+        base["user_markov1"] = U.score_pooled(umk, umk, v, pop, grid, 1.0, 0.0)
+        for name, make in (("markov1", lambda b: U.global_markov(b, lb.trans, pop, cfg.given_user_top_cells)),
+                           ("user_frequent", lambda b: U.context_frequency(b, pop))):
+            base[f"{name}+user"] = U.fuse_location(make(v), hist, v, pop, grid,
+                                                   None if fit_v is None else make(fit_v), hist_fit, fit_v, seed)
+        for scores in base.values():
+            scores["user_coverage"] = cover
+        log.info(f"next_location|given:user: {cover.mean():.1%} of the scored samples have a user with "
+                 f"training visits; weights fitted on "
+                 + ("the validation split" if fit_v is not None else "the scored samples, cross-fitted"))
+        ctx.cache["user_loc"] = dict(pop=pop, hist=hist, hist_fit=hist_fit, fit_v=fit_v, cover=cover,
+                                     baselines={k: (sc, {}) for k, sc in base.items()})
+        return ctx.cache["user_loc"]
+
+    def _given_user(self, adapter, ctx, protocol, pred, plain: Scores) -> List[ResultRecord]:
+        """The model's distribution pooled with the user's history (userinfo.fuse_location), next to
+        baselines that are told the user too. When the user's weight comes out 0 the model is scored
+        exactly as in the plain task."""
+        from . import userinfo as U
+        S = self._user_setup(ctx)
+        cfg, grid, v, top = ctx.cfg, ctx.grid, ctx.visits["test"], ctx.cfg.given_user_top_cells
+        fit_v, pop = S["fit_v"], S["pop"]
+        if protocol == "native":
+            m = U.prediction_sparse(pred, grid, top)
+            m_fit = None
+            if fit_v is not None:
+                with ctx.timed(_key(adapter), self.capability, len(fit_v)):
+                    pf = adapter.predict_location(TargetGuard.hide_visits(fit_v), grid)
+                m_fit = U.prediction_sparse(pf, grid, top)
+        else:
+            probs, probs_val, cand, _ = self._probe_outputs(adapter, ctx, grid)
+            m = U.probe_sparse(probs, cand, pop)
+            m_fit = None
+            if fit_v is not None:
+                if probs_val is None:
+                    raise ValueError("no validation embeddings for the probe")
+                m_fit = U.probe_sparse(probs_val[_fit_visits(ctx)[1]], cand, pop)
+        scores = U.fuse_location(m, S["hist"], v, pop, grid, m_fit, S["hist_fit"] if m_fit is not None else None,
+                                 fit_v if m_fit is not None else None, cfg.eval_seeds[0])
+        if np.all(scores["w_user"] == 0):
+            scores = {**{k: a for k, a in plain[0].items() if not k.startswith("_") and k != "probe_coverage"},
+                      "w_model": scores["w_model"], "w_user": scores["w_user"]}
+        scores["user_coverage"] = S["cover"]
+        log.info(f"[{_key(adapter)}] next_location ({protocol})|given:user: weights model "
+                 f"{np.nanmean(scores['w_model']):.2f}, user {np.nanmean(scores['w_user']):.2f}")
+        task = ("next_location" if protocol == "native" else f"next_location/{protocol}") + "|given:user"
+        return self.emit(ctx, adapter, task, len(v), (scores, {}), S["baselines"], self.USER_BASELINES,
+                         cfg.eval_seeds[0], protocol)
 
 
 # =========================================================================== #
@@ -389,23 +507,34 @@ class ContinuousValueTask(Task):
             cols += [np.sin(2 * np.pi * (t % 86400) / 86400), np.cos(2 * np.pi * (t % 86400) / 86400)]
         return np.column_stack(cols) if cols else None
 
-    def _probe(self, adapter, ctx, reveal):
+    def _probe(self, adapter, ctx, reveal, split: str = "test"):
         """Ridge on the frozen visit-context embedding -> a log-normal predictive distribution.
-        The spread is fitted on VALIDATION residuals, never on the test data being scored."""
-        from .probes import continuous_probe
-        emb = _context_embeddings(adapter, ctx, reveal)
-        feats = {}
-        for name, e in emb.items():
-            extra = self._revealed_features(ctx.visits[name], reveal)
-            feats[name] = e if extra is None else np.column_stack([e, extra])
-        ytr = self._y(ctx.visits["train"])
-        ok = self._valid(ytr, ctx.cfg)
-        ev, yv = None, None
-        if "val" in feats:
-            yval = self._y(ctx.visits["val"])
-            okv = self._valid(yval, ctx.cfg)
-            ev, yv = feats["val"][okv], yval[okv]
-        return continuous_probe(feats["train"][ok], ytr[ok], feats["test"], ev, yv)
+        The spread is fitted on VALIDATION residuals, never on the test data being scored.
+        Fitted once per adapter; split="val" returns its predictions for every validation sample
+        (used by `|given:user` to fit its weight), or None."""
+        key = ("cont_probe", _key(adapter), self.target, reveal)
+        if key not in ctx.cache:
+            from .probes import continuous_probe
+            emb = _context_embeddings(adapter, ctx, reveal)
+            feats = {}
+            for name, e in emb.items():
+                extra = self._revealed_features(ctx.visits[name], reveal)
+                feats[name] = e if extra is None else np.column_stack([e, extra])
+            ytr = self._y(ctx.visits["train"])
+            ok = self._valid(ytr, ctx.cfg)
+            ev, yv = None, None
+            if "val" in feats:
+                yval = self._y(ctx.visits["val"])
+                okv = self._valid(yval, ctx.cfg)
+                ev, yv = feats["val"][okv], yval[okv]
+            if "val" in feats and ctx.cfg.given_user:
+                point, mix, (on_val,) = continuous_probe(feats["train"][ok], ytr[ok], feats["test"], ev, yv,
+                                                         extra=[feats["val"]])
+                ctx.cache[key] = {"test": (point, mix), "val": on_val}
+            else:
+                ctx.cache[key] = {"test": continuous_probe(feats["train"][ok], ytr[ok], feats["test"], ev, yv),
+                                  "val": None}
+        return ctx.cache[key][split]
 
     # TrajGPT's factorisation p(region) p(travel | region) p(duration | region, travel): travel time
     # given the next visit's location, duration given its location and arrival. (The released code's
@@ -482,7 +611,103 @@ class ContinuousValueTask(Task):
                 task += f"|<={cfg.travel_time_max_h:g}h"
             recs += self.emit(ctx, adapter, task, int(keep.sum()), model, ctx.cache[ck],
                               ["train_marginal"], seed, protocol)
+            if cfg.given_user:
+                recs += self.try_protocol(ctx, adapter, self.name, f"{protocol}|given:user",
+                                          lambda: self._given_user(adapter, ctx, reveal, protocol, got, upper)) or []
         return recs
+
+    # ------------------------------------------------------------------ |given:user
+    USER_BASELINES = ["train_marginal+user", "user_marginal"]
+
+    def _task_name(self, protocol, given, cfg) -> str:
+        task = self.name + (f"/{protocol}" if protocol != "native" else "")
+        task += f"|given:{'+'.join(given)}" if given else ""
+        if self.target == "travel_time" and cfg.travel_time_max_h is not None:
+            task += f"|<={cfg.travel_time_max_h:g}h"
+        return task
+
+    def _user_setup(self, ctx, reveal, upper):
+        """The user's time prior (userinfo.UserValuePrior) for the scored and the fit samples, and the
+        user-aware baselines' scores - built once per target and revealed fields."""
+        key = ("user_value", self.target, reveal)
+        if key in ctx.cache:
+            return ctx.cache[key]
+        from . import userinfo as U
+        from .metrics.probabilistic import Mixture
+        cfg, v, seed = ctx.cfg, ctx.visits["test"], ctx.cfg.eval_seeds[0]
+        train = ctx.visits["train"]
+        ytr = self._y(train)
+        ok = self._valid(ytr, cfg)
+        prior = U.UserValuePrior(np.asarray(train.user_id)[ok], ytr[ok])
+        y = self._y(v)
+        keep = self._valid(y, cfg)
+        own_z = (np.where(keep, np.log(np.where(keep, y, 1.0)), np.nan) if _scored_are_training(ctx) else None)
+        mu, sd, has = prior.params(np.asarray(v.user_id), own_z)
+        mu, sd, yk = mu[keep], sd[keep], y[keep]
+        fit_v, _ = _fit_visits(ctx)
+        fit = None
+        if fit_v is not None:
+            yf = self._y(fit_v)
+            okf = self._valid(yf, cfg)
+            if okf.sum() >= 20:
+                muf, sdf, _ = prior.params(np.asarray(fit_v.user_id)[okf])
+                fit = dict(rows=np.flatnonzero(okf), y=yf[okf], mu=muf, sd=sdf)
+        n = len(yk)
+        base = {"user_marginal": continuous_metrics(yk, None, Mixture(np.ones((n, 1)), mu[:, None], sd[:, None], "log"),
+                                                    support_max=upper)}
+        cb = B.ContinuousBaselines(ytr[ok], seed=seed)
+        fit_args = (cb.mixture(len(fit["y"])), fit["y"], fit["mu"], fit["sd"]) if fit else ()
+        fused, w = U.fuse_values(cb.mixture(n), yk, mu, sd, *fit_args, seed=seed)
+        base["train_marginal+user"] = U.value_metrics(yk, fused, support_max=upper)
+        base["train_marginal+user"]["w_user"] = w
+        cover = has[keep].astype(float)
+        for scores in base.values():
+            scores["user_coverage"] = cover
+        ctx.cache[key] = dict(prior=prior, keep=keep, mu=mu, sd=sd, y=yk, fit=fit, fit_v=fit_v, cover=cover,
+                              baselines={k: self._with_pit(sc) for k, sc in base.items()})
+        return ctx.cache[key]
+
+    def _given_user(self, adapter, ctx, reveal, protocol, got, upper) -> List[ResultRecord]:
+        """The model's predictive distribution times the user's prior to a fitted power
+        (userinfo.fuse_values), next to baselines that are told the user too."""
+        from . import userinfo as U
+        S = self._user_setup(ctx, reveal, upper)
+        cfg, keep, fit = ctx.cfg, S["keep"], S["fit"]
+        point, mix, samples, sigma = got
+        rows = lambda a, idx: None if a is None else (U.take_mixture(a, idx) if hasattr(a, "space") else np.asarray(a)[idx])
+        fit_pred = None
+        if fit is not None:
+            if protocol == "native":
+                with ctx.timed(_key(adapter), f"{self.capability}/{self.target}", len(S["fit_v"])):
+                    pf = adapter.predict_continuous(TargetGuard.hide_visits(S["fit_v"], reveal), self.target)
+                fit_pred = tuple(rows(a, fit["rows"]) for a in self._to_minutes(pf))
+            else:
+                on_val = self._probe(adapter, ctx, reveal, split="val")
+                if on_val is None:
+                    raise ValueError("no validation predictions from the probe")
+                idx = _fit_visits(ctx)[1][fit["rows"]]
+                fit_pred = (rows(on_val[0], idx), rows(on_val[1], idx), None)
+        # a point forecast becomes a log-normal: spread from the validation residuals in log space
+        log_sigma = None
+        if mix is None and samples is None:
+            log_sigma = S["prior"].sd_g
+            if fit_pred is not None and fit_pred[0] is not None:
+                r = np.log(fit["y"]) - np.log(np.maximum(fit_pred[0], 1e-6))
+                log_sigma = float(np.std(r[np.isfinite(r)])) or log_sigma
+        mt = U.to_log_mixture(rows(point, keep), rows(mix, keep), rows(samples, keep), log_sigma)
+        fit_args = ((U.to_log_mixture(*fit_pred, log_sigma), fit["y"], fit["mu"], fit["sd"])
+                    if fit_pred is not None else ())
+        fused, w = U.fuse_values(mt, S["y"], S["mu"], S["sd"], *fit_args, seed=cfg.eval_seeds[0])
+        if np.all(w == 0):                       # the user's prior is not used: score the model as it is
+            scores = continuous_metrics(S["y"], rows(point, keep), rows(mix, keep), rows(samples, keep), sigma, upper)
+        else:
+            scores = U.value_metrics(S["y"], fused, support_max=upper)
+        scores["w_user"], scores["user_coverage"] = w, S["cover"]
+        log.info(f"[{_key(adapter)}] {self.name} ({protocol}, given {'+'.join(reveal + ('user',))}): "
+                 f"weight of the user's prior {np.mean(w):.2f}")
+        task = self._task_name(protocol, reveal + ("user",), cfg)
+        return self.emit(ctx, adapter, task, len(S["y"]), self._with_pit(scores), S["baselines"],
+                         self.USER_BASELINES, cfg.eval_seeds[0], protocol)
 
 
 # =========================================================================== #

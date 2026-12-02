@@ -103,6 +103,17 @@ _SPECS = [
        "Coverage: share of the query's regions / road segments in the top-1 retrieved trajectory"),
     _S("cr@5", "retrieval", True, "fraction", "bounded", (0, 1), None, "mean",
        "Coverage over the union of the top-5 retrieved trajectories"),
+    # --- `|given:user`: how the user's information was combined ---------------------
+    # Their own family, so they never enter a location or time summary.
+    _S("w_model", "fusion", True, "weight", "none", (0, INF), None, "mean",
+       "Pooling exponent of the predictor's own distribution, fitted on validation (0 = it adds "
+       "nothing to what the user's history says). How much an exponent changes the result depends on "
+       "how sharp each distribution is: read the rows' metrics for the effect"),
+    _S("w_user", "fusion", True, "weight", "none", (0, INF), None, "mean",
+       "Pooling exponent of the user's prior, fitted on validation (0 = not used)"),
+    _S("user_coverage", "fusion", True, "fraction", "none", (0, 1), None, "mean",
+       "Share of the scored samples whose user has visits in the training split - the user's "
+       "information can only help these"),
     # --- efficiency -------------------------------------------------------------
     _S("n_parameters", "efficiency", False, "count", "none", (0, INF)),
     _S("latency_ms_per_sample", "efficiency", False, "ms", "none", (0, INF)),

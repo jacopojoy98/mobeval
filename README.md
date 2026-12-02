@@ -367,7 +367,8 @@ CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml RESULTS_DIR=$HOME/resul
 - **Checkpoint check.** A checkpoint must come from the same training data.
   - New checkpoints record a fingerprint of the training side only (`train_split_fingerprint`).
   - Older ones are checked against the config's own test file, which is read once for that.
-  - A checkpoint from other training data is still refused.
+  - A checkpoint from other training data gets a warning and is evaluated anyway
+    (`check_provenance: error` refuses it).
 - **Runs and resuming.** Each test set gets its own run, `runs/<run_id>-test-<file name>/`. The
   records carry the test set's name (`dataset`), and `run_info.json` its size and grid.
   `RESUME=latest` continues that test set's own newest run, and an ordinary `evaluate --resume`
@@ -413,9 +414,10 @@ longer grows with the dataset.
 ## Training is always on the evaluation split
 
 `train` builds the same `EvalContext` as `evaluate` and trains only on its `train` split, with early
-stopping on `val`. Every checkpoint stores a fingerprint of the split assignment; `evaluate` refuses a
-checkpoint whose fingerprint differs from the current split (`check_provenance: error | warn | off`),
-because such a model may have been trained on today's test data. Checkpoints pre-trained elsewhere (e.g.
+stopping on `val`. Every checkpoint stores a fingerprint of the split assignment; `evaluate` warns
+about a checkpoint whose fingerprint differs from the current split, because such a model may have been
+trained on today's test data, and evaluates it anyway (`check_provenance: warn`, the default; `error`
+refuses it, `off` skips the check). Checkpoints pre-trained elsewhere (e.g.
 the public UniTraj weights) must be declared with `external_pretraining: true`.
 
 ## Models

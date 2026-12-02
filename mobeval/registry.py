@@ -192,7 +192,7 @@ def load_model(spec: dict, ctx=None, output_dir=".", check_provenance: str = "er
             if msg:
                 if check_provenance == "error":
                     raise ProvenanceError(msg)
-                log.warning(msg)
+                log.warning(msg + " Evaluating it anyway (check_provenance: warn; set it to error to stop).")
     ad.name = spec.get("name", ad.name)
     if "run_tag" in spec:
         ad.run_tag = spec["run_tag"]

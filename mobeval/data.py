@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Optional
 
+import logging
+
 import numpy as np
 import pandas as pd
 
@@ -81,7 +83,10 @@ class MobilityDataset:
             raise ValueError(f"'split' column must contain train and test (and optionally val), found {sorted(labels)}")
         both = set(p.loc[p["split"] == "train", "traj_id"]) & set(p.loc[p["split"] == "test", "traj_id"])
         if both:
-            raise ValueError(f"{len(both)} trajectories appear in both train and test, e.g. {sorted(both)[:3]}")
+            # kept in train (the models saw them there), scored nowhere
+            logging.getLogger("mobeval.data").warning(f"{len(both)} trajectories appear in both train and test, e.g. {sorted(both)[:3]}: "
+                        f"removed from test, kept in train")
+            p = p[~(p["traj_id"].isin(both) & p["split"].eq("test"))]
         sub = lambda mask: MobilityDataset(p[mask], self.name)
         out = {"test": sub(p["split"] == "test")}
         if "val" in labels:

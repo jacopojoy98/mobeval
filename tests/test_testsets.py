@@ -88,11 +88,16 @@ def test_named_test_sets_end_to_end(files, tmp_path):
     torch.save(ck, ck_path)
     assert main(["evaluate", "--config", str(path), "--test-path", str(files / "test_B.csv"),
                  "--models", "TrajGPT"]) in (0, None)
-    # ... and one from other training data is still refused
+    # ... one from other training data is evaluated with a warning by default, refused with
+    # check_provenance: error
     ck["meta"]["provenance"]["train_fingerprint"] = "0" * 16
     torch.save(ck, ck_path)
+    assert main(["evaluate", "--config", str(path), "--test-path", str(files / "test_B.csv"),
+                 "--models", "TrajGPT"]) in (0, None)
+    strict = tmp_path / "strict.json"
+    strict.write_text(json.dumps({**cfg, "check_provenance": "error"}))
     with pytest.raises(ProvenanceError):
-        main(["evaluate", "--config", str(path), "--test-path", str(files / "test_B.csv"), "--models", "TrajGPT"])
+        main(["evaluate", "--config", str(strict), "--test-path", str(files / "test_B.csv"), "--models", "TrajGPT"])
 
     # the comparison: newest run per model and test set, report, tables and figures
     sys.path.insert(0, str(ROOT))

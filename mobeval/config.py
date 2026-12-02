@@ -7,7 +7,7 @@
     checkpoint_dir: null                # defaults to output_dir/checkpoints, shared by every run
     dataset:   {loader: geolife, path: /data/geolife}          # or csv / synthetic
     eval:      {window_length: 64, eval_seeds: [0, 1, 2], ...} # any EvalConfig field
-    check_provenance: error                                    # error | warn | off
+    check_provenance: warn                                     # warn (default) | error | off
     models:
       - {name: UniTraj-ft, type: unitraj, train: {init_from: model.pt, epochs: 20, device: cuda}}
       - {name: TrajGPT, type: trajgpt, train: {epochs: 100}, arch: {input_order: fixed}}
@@ -85,7 +85,9 @@ def apply_defaults(cfg: dict) -> dict:
         _check_keys(m, MODEL_KEYS, f"model '{m['name']}'")
     cfg.setdefault("output_dir", "results")
     cfg.setdefault("eval", {})
-    cfg.setdefault("check_provenance", "error")
+    # warn: a checkpoint whose training split differs from this one (e.g. a test file that overlaps
+    # the training file by design) is evaluated anyway, with a warning; error: refused
+    cfg.setdefault("check_provenance", "warn")
     # Each invocation writes its report into output_dir/runs/<run_id>/ so concurrent or repeated
     # jobs never overwrite each other. Checkpoints stay in the shared output_dir/checkpoints/.
     cfg.setdefault("run_dirs", True)

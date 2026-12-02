@@ -225,7 +225,10 @@ class EvalContext:
         if self._reference_fps is None:
             self._reference_fps = set()
             if self.reference_test_ids is not None:
-                self._reference_fps.add(self.split_fingerprint(test_ids=self.reference_test_ids()))
+                try:
+                    self._reference_fps.add(self.split_fingerprint(test_ids=self.reference_test_ids()))
+                except Exception as e:                                      # noqa: BLE001
+                    log.warning(f"could not read the original test file to check older checkpoints: {e!r}")
         return self._reference_fps
 
     def provenance(self, **extra) -> dict:

@@ -43,3 +43,20 @@ def test_the_other_modes_are_unchanged(tmp_path):
     assert set(p[p.split.eq("test")].traj_id) == {"u4:d"}
     p = from_csv(**_write(tmp_path), on_split_overlap="separate").points
     assert set(p.traj_id) == {"train/u1:a", "train/u2:b", "train/u3:c", "test/u1:a", "test/u2:b", "test/u4:d"}
+
+
+def test_a_trip_labelled_both_train_and_test_is_scored_nowhere(caplog):
+    """Datasets that bring their own `split` column: the trip stays in train, leaves test, with a warning."""
+    from mobeval.data import MobilityDataset
+    rows = [{"user_id": u, "traj_id": t, "t": 60 * i + k, "lat": 45 + 1e-3 * i, "lon": 9.0, "split": s}
+            for k, (u, t, s) in enumerate([("u1", "a", "train"), ("u1", "a", "test"), ("u2", "b", "train"),
+                                           ("u3", "c", "test")]) for i in range(5)]
+    caplog.set_level(logging.WARNING)
+    sp = MobilityDataset(pd.DataFrame(rows), "x").split(by="predefined")
+    assert set(sp["train"].points.traj_id) >= {"a"} and set(sp["test"].points.traj_id) == {"c"}
+    assert "appear in both train and test" in caplog.text
+
+
+def test_checkpoints_from_another_split_are_warned_about_by_default():
+    from mobeval.config import apply_defaults
+    assert apply_defaults({"dataset": {"loader": "synthetic"}, "models": []})["check_provenance"] == "warn"

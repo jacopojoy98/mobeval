@@ -4,6 +4,7 @@
     python -m mobeval evaluate --config exp.yaml [--models A B]   # evaluate all models, write report
     python -m mobeval snapshots --config exp.yaml --models A [--every 100] [--max-snapshots 10]
                                                                   # which epoch is best (train.save_every)
+    python -m mobeval evaluate --config exp.yaml --from-sweep [--pick family]   # ... and evaluate it
     python -m mobeval run      --config exp.yaml                  # train (missing checkpoints) + evaluate
     python -m mobeval run      --config exp.yaml --resume         # continue the newest run after a crash
     python -m mobeval context  --config exp.yaml --out data/context   # POI/road features from OSM
@@ -126,10 +127,13 @@ def test_set_slug(name: str) -> str:
 
 def _run_label(args) -> str:
     """The command's name in run ids: `test-<name>` for a named test set, so its runs can be told
-    apart (and resumed) among the runs sharing one results folder."""
+    apart (and resumed) among the runs sharing one results folder; `chosen` / `chosen-test-<name>`
+    when the weights are chosen from a snapshot sweep or by hand (mobeval/chosen.py)."""
+    chosen = args.command == "evaluate" and (getattr(args, "from_sweep", None) or getattr(args, "epoch", None))
     if args.command == "evaluate" and getattr(args, "test_path", None):
-        return "test-" + test_set_slug(args.test_name or Path(args.test_path).stem)
-    return args.command
+        name = "test-" + test_set_slug(args.test_name or Path(args.test_path).stem)
+        return f"chosen-{name}" if chosen else name
+    return "chosen" if chosen else args.command
 
 
 def _resume_training(spec, cfg, only_missing):
@@ -281,7 +285,10 @@ def cmd_train(cfg, names, ctx=None, only_missing=False):
     return ctx
 
 
-def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
+def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False, weights=None):
+    """Evaluate the selected models. `weights` (mobeval/chosen.py): score chosen epochs instead of
+    the weights each training kept - a model whose task families chose different epochs is loaded
+    once per epoch, one at a time, each scoring its own families' tasks."""
     from . import layout
     from .registry import load_model
     from .report import family_summary, leaderboard, markdown_report
@@ -291,7 +298,18 @@ def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
     lay = layout.get()
     out = lay.run_dir if lay else Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    adapters = [load_model(s, ctx, cfg["output_dir"], cfg["check_provenance"]) for s in _select(cfg, names)]
+    specs = _select(cfg, names)
+    units = [t.name for t in pipe.tasks]
+    plan = weights.plan(specs, units) if weights is not None else [(s, None, None) for s in specs]
+    weights_doc = weights.describe(plan, units) if weights is not None else None
+    _check_weights(out, weights_doc, resume)
+    if weights_doc is not None:
+        (out / "weights.json").write_text(json.dumps(weights_doc, indent=2, default=str))
+        layout.mirror(out / "weights.json")
+        for r in weights_doc["rows"]:
+            log.info(f"{r['model']}: {r['weights']} epoch {r['epoch']} for {', '.join(r['tasks'])} ({r['chosen_by']})")
+    stage_to = cfg["output_dir"]
+    grouped = any(us is not None for _, us, _ in plan)
 
     # Bound to its file from the start: every finished task is written out immediately, so a
     # crash (or a walltime kill) half-way through leaves the completed tasks on disk.
@@ -300,12 +318,23 @@ def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
         store.on_persist = lay.mirror
     if store.resumed:
         log.info(f"resuming run {out.name}: {store.resumed} records kept from the previous attempt")
-    store = pipe.run(adapters, ctx, store)
+    te = None
+    if not grouped:
+        adapters = [load_model(w.spec(s, stage_to) if w is not None else s, ctx, cfg["output_dir"],
+                               cfg["check_provenance"]) for s, _, w in plan]
+        store = pipe.run(adapters, ctx, store)
+    else:
+        adapters = None
+        te = _train_eval_start(ctx, out, resume, lay) if ctx.cfg.train_eval else None
+        store = _evaluate_groups(cfg, plan, pipe, ctx, store, te, stage_to)
 
     leaderboard(store).to_csv(out / "leaderboard.csv", index=False)
     family_summary(store.to_frame()).to_csv(out / "family_summary.csv")
     progress.get().set_phase("writing report")
-    (out / "report.md").write_text(markdown_report(store, ctx, cfg.get("title", f"Evaluation on {ctx.dataset_name}")))
+    report = markdown_report(store, ctx, cfg.get("title", f"Evaluation on {ctx.dataset_name}"))
+    if weights_doc is not None:
+        report = weights.markdown(weights_doc) + "\n" + report
+    (out / "report.md").write_text(report)
     test_set = None
     if ctx.test_set:
         test_set = {"name": ctx.test_set, "path": cfg["dataset"].get("test_path"),
@@ -316,10 +345,17 @@ def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
                     "test_trajectories": int(ctx.splits["test"].points.traj_id.nunique())}
     (out / "run_info.json").write_text(json.dumps({"fingerprint": ctx.fingerprint, "config": cfg,
                                                    "run_id": lay.run_id if lay else None, "test_set": test_set,
+                                                   "weights": weights_doc or {"mode": "kept"},
                                                    "errors": [e[:3] for e in ctx.errors], "skipped": ctx.skipped},
                                                   indent=2, default=str))
-    extra = _train_eval(cfg, names, pipe, ctx, adapters, store, out, resume, lay) if ctx.cfg.train_eval else []
-    if ctx.cfg.visualize_samples:
+    if not grouped:
+        extra = _train_eval(cfg, names, pipe, ctx, adapters, store, out, resume, lay) if ctx.cfg.train_eval else []
+    else:
+        extra = _train_eval_finish(cfg, names, ctx, te[0], te[2], store, out) if te is not None else []
+    if ctx.cfg.visualize_samples and grouped:
+        log.info("sample figures: not drawn when a model is scored with several epochs (--pick family); "
+                 "use --pick overall or --epoch for them")
+    elif ctx.cfg.visualize_samples:
         progress.get().set_phase("drawing sample figures")
         try:                                            # pictures must never cost a finished evaluation
             from .visualize import make_samples
@@ -336,24 +372,90 @@ def cmd_evaluate(cfg, names, pipe=None, ctx=None, resume=False):
     return store, ctx
 
 
-def _train_eval(cfg, names, pipe, ctx, adapters, store, out, resume, lay) -> list:
-    """`eval.train_eval`: score the same models on a sample of the train split and compare with test."""
+def _check_weights(out, doc, resume):
+    """A resumed run carries on only with the weights it started with (weights.json)."""
+    from . import chosen
+    f = Path(out) / "weights.json"
+    if not resume:
+        return
+    old = json.loads(f.read_text()) if f.exists() else None
+    if old is None and doc is None:
+        return
+    if old is None and (Path(out) / "results.jsonl").exists():
+        raise SystemExit(f"--resume: {Path(out).name} scored the weights each training kept; start a new run "
+                         f"for the chosen epochs (without --resume)")
+    if old is not None and doc is None:
+        raise SystemExit(f"--resume: {Path(out).name} scored chosen epochs ({old.get('mode')}); resume it with the "
+                         f"same --from-sweep / --pick / --epoch, or start a new run")
+    if old is not None and chosen.comparable(old) != chosen.comparable(doc):
+        raise SystemExit(f"--resume: {Path(out).name} scored other weights (see its weights.json): the sweep or "
+                         f"the choice has changed since. Start a new run (without --resume).")
+
+
+def _evaluate_groups(cfg, plan, pipe, ctx, store, te, stage_to):
+    """One set of weights at a time: load it, score the tasks it was chosen for (and their share of
+    eval.train_eval), then forget it - including what the context cached for it, which is keyed by
+    the model's name and would otherwise be reused by the next epoch of the same model."""
     import dataclasses
-    from .registry import checkpoint_path
-    from .report import fit_section, leaderboard, train_vs_test, training_curves
+    import gc
+    from . import snapshots as S
+    from .registry import load_model
+    from .runner import EvaluationPipeline
+    tview, tpipe, tstore = te if te is not None else (None, None, None)
+    rep = progress.get()
+    for spec, units, w in plan:
+        ad = load_model(w.spec(spec, stage_to) if w is not None else spec, ctx, cfg["output_dir"],
+                        cfg["check_provenance"])
+        sub = pipe if units is None else EvaluationPipeline(pipe.cfg, tasks=[t for t in pipe.tasks if t.name in units])
+        tsub = None
+        if tpipe is not None:
+            tsub = tpipe if units is None else EvaluationPipeline(
+                dataclasses.replace(tpipe.cfg), tasks=[t for t in tpipe.tasks if t.name in units])
+        n = sum(t.applicable(ad) for t in sub.tasks) + (sum(t.applicable(ad) for t in tsub.tasks) if tsub else 0)
+        rep.set_plan(rep.state.get("steps_total", 0) + n if rep.active else n)
+        if w is not None:
+            log.info(f"{spec['name']}: {w.label()} for {', '.join(t.name for t in sub.tasks) or 'nothing'}")
+        store = sub.run([ad], ctx, store, count_plan=False)
+        if tsub is not None and tsub.tasks:
+            te[2] = tstore = tsub.run([ad], tview, tstore, count_plan=False)
+        S.release(ad, [ctx, tview])
+        del ad
+        gc.collect()
+    return store
+
+
+def _train_eval_start(ctx, out, resume, lay):
+    """The training-data side of `eval.train_eval`: [view, pipeline, store], or None."""
+    import dataclasses
     from .results import ResultStore
     from .runner import EvaluationPipeline
     wanted = set(ctx.cfg.train_eval_tasks) & (set(ctx.cfg.tasks) if ctx.cfg.tasks is not None else set(ctx.cfg.train_eval_tasks))
     if not wanted:
         log.warning("train_eval: none of train_eval_tasks is among eval.tasks - nothing to score on train")
-        return []
-    progress.get().set_phase("scoring on the training data")
+        return None
     view = ctx.split_view("train")
     tpipe = EvaluationPipeline(dataclasses.replace(ctx.cfg, tasks=tuple(sorted(wanted))))
     tstore = ResultStore(out / "results_train.jsonl", resume=resume)
     if lay is not None:
         tstore.on_persist = lay.mirror
+    return [view, tpipe, tstore]
+
+
+def _train_eval(cfg, names, pipe, ctx, adapters, store, out, resume, lay) -> list:
+    """`eval.train_eval`: score the same models on a sample of the train split and compare with test."""
+    te = _train_eval_start(ctx, out, resume, lay)
+    if te is None:
+        return []
+    progress.get().set_phase("scoring on the training data")
+    view, tpipe, tstore = te
     tstore = tpipe.run(adapters, view, tstore)
+    return _train_eval_finish(cfg, names, ctx, view, tstore, store, out)
+
+
+def _train_eval_finish(cfg, names, ctx, view, tstore, store, out) -> list:
+    """Write the training-data results and the train-vs-test comparison, and add the fit section."""
+    from .registry import checkpoint_path
+    from .report import fit_section, leaderboard, train_vs_test, training_curves
     for r in tstore.records:
         r.split = "train"
     tstore.persist()
@@ -678,11 +780,23 @@ def main(argv=None):
     n.add_argument("--split", choices=["val", "test"], default="val",
                    help="snapshots: score on the validation split (default: choosing an epoch on test "
                         "overstates its test score) or on test")
-    n.add_argument("--snapshot-dir", nargs="*", help="snapshots: extra folders holding <model>/epoch_*.pt "
-                   "(<output_dir>/snapshots and <persist_dir>/snapshots are always searched)")
+    n.add_argument("--snapshot-dir", nargs="*", help="snapshots, evaluate --from-sweep/--epoch: extra folders "
+                   "holding <model>/epoch_*.pt (<output_dir>/snapshots, <persist_dir>/snapshots and "
+                   "$RESULTS_DIR/snapshots are always searched)")
     n.add_argument("--tasks", nargs="*", help="snapshots: only these tasks (default: eval.tasks, without efficiency)")
     n.add_argument("--train-eval", action="store_true",
                    help="snapshots: also score each snapshot on a sample of the training data (eval.train_eval)")
+    c = ap.add_argument_group("chosen epochs (evaluate the epochs a snapshot sweep chose; see mobeval/chosen.py)")
+    c.add_argument("--from-sweep", nargs="?", const="latest", metavar="RUN",
+                   help="evaluate: score each model with the epoch its snapshot sweep chose, not the weights its "
+                        "training kept. RUN: latest (default: each model's newest sweep), a run id "
+                        "(<run_id>-snapshots) or a run folder")
+    c.add_argument("--pick", choices=["overall", "family"], default="overall",
+                   help="evaluate --from-sweep: overall = each model's best overall epoch for every task "
+                        "(default); family = each task family with the epoch that does best on it")
+    c.add_argument("--epoch", nargs="*", metavar="MODEL=EPOCH",
+                   help="evaluate: these models with these epochs (a number, kept or last), with or without "
+                        "--from-sweep, which they override")
     t = ap.add_argument_group("test sets (evaluate one of several test files of the same training)")
     t.add_argument("--test-path", help="evaluate: score this csv file in place of dataset.test_path (same columns); "
                                        "run once per file of a folder: jobs/submit_testsets.sh")
@@ -754,7 +868,14 @@ def main(argv=None):
             # one whose checkpoint is marked incomplete, which is what a re-submitted job wants.
             cmd_train(cfg, args.models, only_missing=bool(args.resume))
         elif args.command == "evaluate":
-            cmd_evaluate(cfg, args.models, resume=bool(args.resume))
+            weights = None
+            if args.from_sweep or args.epoch:
+                from . import chosen
+                weights = chosen.select(cfg, args.models, from_sweep=args.from_sweep, pick=args.pick,
+                                        epochs=args.epoch,
+                                        snapshot_dirs=[Path(d) for d in (args.snapshot_dir or [])] + _snapshot_dirs(cfg),
+                                        folders=chosen.runs_folders(cfg, lay.persist_dir))
+            cmd_evaluate(cfg, args.models, resume=bool(args.resume), weights=weights)
         elif args.command == "snapshots":
             cmd_snapshots(cfg, args, resume=bool(args.resume))
         else:                                   # run / smoke
@@ -801,12 +922,19 @@ def _install_signal_handlers():
             pass
 
 
+def run_kind(run_dir) -> str:
+    """The command part of a run id (<date>-<time>-<job>-<kind>): evaluate, snapshots, test-A, chosen..."""
+    parts = Path(run_dir).name.split("-", 3)
+    return parts[3] if len(parts) == 4 else Path(run_dir).name
+
+
 def resumable_runs(previous, command: str, label: str) -> list:
     """The earlier runs `--resume latest` may continue: never a run of another kind - a snapshot
-    sweep continues its own runs, a test set its own, an ordinary evaluation neither of those."""
-    if command == "snapshots" or label.startswith("test-"):
-        return [d for d in previous if Path(d).name.endswith(f"-{label}")]
-    return [d for d in previous if not Path(d).name.endswith("-snapshots") and "-test-" not in Path(d).name]
+    sweep continues its own runs, a test set its own, an evaluation of chosen epochs its own, an
+    ordinary evaluation none of those."""
+    if command == "snapshots" or label.startswith(("test-", "chosen")):
+        return [d for d in previous if run_kind(d) == label]
+    return [d for d in previous if run_kind(d) != "snapshots" and not run_kind(d).startswith(("test-", "chosen"))]
 
 
 def _setup_layout(cfg, args, rep):
@@ -845,6 +973,10 @@ def _load_cfg(args, ap):
             ap.error("--config is required")
         from .config import load_config
         cfg = load_config(args.config)
+    if (args.from_sweep or args.epoch) and args.command != "evaluate":
+        ap.error("--from-sweep / --epoch are for `mobeval evaluate`")
+    if args.pick != "overall" and not args.from_sweep:
+        ap.error("--pick needs --from-sweep")
     if getattr(args, "test_path", None):
         if args.command != "evaluate":
             ap.error("--test-path is for `mobeval evaluate` (models are trained on the config's own data)")

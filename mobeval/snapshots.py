@@ -19,8 +19,9 @@ and report.md opens with the best epoch of each model. `python plot_snapshots.py
 draws the figures.
 
 The snapshots are scored on the VALIDATION split by default: picking the epoch with the best test
-score and then reporting that score would overstate it. Evaluate the chosen snapshot on the test
-split afterwards, as a model of its own (report.md prints the config entry).
+score and then reporting that score would overstate it. Evaluate the chosen epochs on the test split
+afterwards: `mobeval evaluate --from-sweep [--pick family]` (mobeval/chosen.py), or one snapshot as a
+model of its own (report.md prints the config entry).
 """
 from __future__ import annotations
 
@@ -272,12 +273,19 @@ def summarize(lb: pd.DataFrame, snaps: pd.DataFrame) -> Tuple[pd.DataFrame, pd.D
 
     The average is taken per task family first, then over the families, so each family counts
     once: six anomaly rows do not outvote one retrieval row."""
+    summary, overall, _ = summarize_full(lb, snaps)
+    return summary, overall
+
+
+def summarize_full(lb: pd.DataFrame, snaps: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """summarize(), plus one row per evaluated model and task family: its average position within
+    that family (what `mobeval evaluate --from-sweep --pick family` chooses from)."""
     d = primary_rows(lb)
     info = snaps.set_index("model")
     bl = d[d.is_baseline & ~d.model.str.replace("baseline:", "", regex=False).isin(NOT_A_BASELINE)]
     m = d[d.model.isin(info.index)].copy()
     if m.empty:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     m["base"] = m.model.map(info.base)
     m["epoch"] = m.model.map(info.epoch)
     m["kind"] = m.model.map(info.kind)
@@ -340,7 +348,18 @@ def summarize(lb: pd.DataFrame, snaps: pd.DataFrame) -> Tuple[pd.DataFrame, pd.D
             r = g.loc[ok, "val_loss"].rank(method="average")
             overall.loc[r.index, "val_loss_position"] = (r - 1) / (ok.sum() - 1)
     overall = overall.sort_values(["base", "epoch", "kind"], kind="stable").reset_index(drop=True)
-    return summary, overall
+    for c in ("epoch", "kind", "kept"):
+        fam[c] = fam.model.map(info[c])
+    fam["kept"] = fam.kept.fillna(False).astype(bool)
+    return summary, overall, fam
+
+
+def best_in_family(fam: pd.DataFrame, base: str, family: str) -> Optional[pd.Series]:
+    """The weights with the lowest average position within one task family (the earlier epoch on a tie)."""
+    g = fam[fam.base.eq(base) & fam.family.eq(family)] if len(fam) else fam
+    if g.empty:
+        return None
+    return g.sort_values(["position", "epoch"], kind="stable").iloc[0]
 
 
 def best_overall(overall: pd.DataFrame, base: str) -> Optional[pd.Series]:
@@ -431,7 +450,8 @@ def markdown(summary: pd.DataFrame, overall: pd.DataFrame, snaps: pd.DataFrame, 
             row = snaps[snaps.model.eq(b.model)].iloc[0]
             spec = (bases or {}).get(base, {})
             adapter = json.dumps(spec.get("adapter") or {}).replace('"', "")
-            lines += ["To evaluate it on the test split, add it to the config as a model of its own:", "",
+            lines += ["To evaluate it on the test split: `mobeval evaluate --from-sweep` (every model's best overall "
+                      "epoch; `--pick family` for each family's best), or add it to the config as a model of its own:", "",
                       "```yaml",
                       f"  - name: {b.model}",
                       f"    type: {spec.get('type', '<the type of ' + base + '>')}",

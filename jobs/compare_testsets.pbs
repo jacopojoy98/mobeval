@@ -9,6 +9,8 @@
 # Submitted automatically, after the evaluations, by jobs/submit_testsets.sh. It reads each test
 # set's newest run (runs/*-test-*) and writes $RESULTS_DIR/testsets/: report.md, the tables and
 # the figures (70_*, 71_*).
+# WEIGHTS=chosen: only the runs of chosen epochs (evaluate.pbs with FROM_SWEEP / EPOCHS), written to
+# $RESULTS_DIR/testsets_chosen/; WEIGHTS=kept: only the runs of the kept weights ($RESULTS_DIR/testsets_kept/).
 
 cd "$PBS_O_WORKDIR"
 source jobs/env.sh
@@ -27,12 +29,13 @@ for base in "$RESULTS_DIR/runs" "$RESULTS_DIR/latest/runs"; do
     done
 done
 
+OUTNAME="testsets${WEIGHTS:+_$WEIGHTS}"
 status=0
-python compare_testsets.py "$SCRATCH/results" --out "$SCRATCH/results/testsets" || status=$?
-if [ -d "$SCRATCH/results/testsets" ]; then
-    mkdir -p "$RESULTS_DIR/testsets"
-    cp -r "$SCRATCH/results/testsets/." "$RESULTS_DIR/testsets/"
+python compare_testsets.py "$SCRATCH/results" --out "$SCRATCH/results/$OUTNAME" ${WEIGHTS:+--weights "$WEIGHTS"} || status=$?
+if [ -d "$SCRATCH/results/$OUTNAME" ]; then
+    mkdir -p "$RESULTS_DIR/$OUTNAME"
+    cp -r "$SCRATCH/results/$OUTNAME/." "$RESULTS_DIR/$OUTNAME/"
 fi
 case "$SCRATCH" in /scratch/"$USER"/mobeval/?*) rm -rf "$SCRATCH" 2>/dev/null || true;; esac
-echo "comparison: $RESULTS_DIR/testsets/report.md"
+echo "comparison: $RESULTS_DIR/$OUTNAME/report.md"
 exit $status

@@ -59,6 +59,14 @@ and the validation split (`mobeval snapshots`, `cmd_snapshots` + `snapshots.py`,
 the snapshots of `train.save_every` one model at a time). A new task that reads the scored split
 some other way must follow `eval_split` too.
 
+`evaluate --from-sweep` / `--epoch` (`chosen.py`) then scores the epochs a sweep chose: `chosen.select`
+reads the sweep's snapshots.csv and leaderboard.csv (`snapshots.summarize_full` gives the overall and
+the per-family positions) and returns a `Selection`; `Selection.plan` maps every pipeline task unit to
+its family (`UNIT_FAMILY`) and so to a set of weights. A model with one set of weights goes through
+the ordinary `cmd_evaluate` path under its own name; one with several is loaded once per set
+(`cli._evaluate_groups`), each scoring only its own task units, and the context's per-model caches
+are released between them, since they are keyed by the model's name.
+
 `userinfo.py` holds the `|given:user` variants of next location and of the time targets
 (`NextLocationTask._given_user`, `ContinuousValueTask._given_user`): every predictor is also told who
 the user is, the models by pooling their predictive distribution with the user's prior (weights

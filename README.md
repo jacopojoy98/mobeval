@@ -711,7 +711,8 @@ qsub -v CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml,RESULTS_DIR=$HO
   evaluating that many models, so `MAX` and `TASKS` are what keep it in hand.
 - **The snapshots are scored on the validation split** (`SPLIT=val`, the default). Choosing the epoch
   with the best test score and then reporting that score would overstate it. Once you have chosen,
-  evaluate that snapshot on the test split as a model of its own: report.md prints the config entry.
+  evaluate those epochs on the test split: `--from-sweep` (next section) does it for every model at
+  once, or add one snapshot to the config as a model of its own (report.md prints the entry).
   `SPLIT=test` is there, and the report then warns that the scores are optimistic.
 - Efficiency (identical for every snapshot) and the sample maps are left out. `TRAIN_EVAL=1` also
   scores each snapshot on a sample of the training data, and the figures then show it as a dotted line.
@@ -734,6 +735,49 @@ Figures (`python plot_snapshots.py $RESULTS_DIR/runs/<run id> --out figures_snap
 | `42_snapshot_ranking` | each epoch's average position over the task families, next to the same epochs ordered by validation loss alone: where the lines part, the loss did not pick the epoch that does best |
 
 `--models` and `--families recovery location ...` restrict the figures.
+
+### Evaluating the epochs the sweep chose
+
+`mobeval evaluate --from-sweep` scores each model with the epoch its snapshot sweep chose, instead of
+the weights its training kept (its lowest validation loss), on the test split or on any test file:
+
+```bash
+# one evaluation, the config's test file
+qsub -v CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml,RESULTS_DIR=$HOME/results/MilanDataset_LongTrain,FROM_SWEEP=latest,PICK=family jobs/evaluate.pbs
+# every test file of a folder, and their comparison
+FROM_SWEEP=latest PICK=family CONFIG=$PWD/examples/configs/MilanDataset_LongTrain.yaml RESULTS_DIR=$HOME/results/MilanDataset_LongTrain \
+    bash jobs/submit_testsets.sh /home/jcolombini/data/Test
+# locally:  python -m mobeval evaluate --config exp.yaml --from-sweep --pick family
+```
+
+Three ways to choose:
+
+| option | each model is scored with |
+|---|---|
+| `PICK=overall` (default) | its best overall epoch in the sweep (the "Best overall" of the sweep's report.md), for every task |
+| `PICK=family` | for each task family, the epoch that does best on that family: e.g. CLIP's location and duration at an early epoch, its recovery and retrieval at the last one. Families the sweep did not score (efficiency, generation when it was left out) use the overall epoch |
+| `EPOCHS=CLIPMobility=2000:TransferTraj=kept` (`--epoch CLIPMobility=2000 TransferTraj=kept`) | the epochs you name: a number, `kept` or `last`. Works without a sweep, and overrides it for those models |
+
+- `FROM_SWEEP=latest` takes, for each model, the newest snapshot run (`runs/<run_id>-snapshots`) that
+  evaluated it, so models swept in separate jobs each come from their own run; `FROM_SWEEP=<run id>`
+  takes that run. Models no sweep evaluated, and models without `train:` (public checkpoints, reference
+  models), are scored as usual.
+- The weights are the snapshot files the sweep evaluated (`$RESULTS_DIR/snapshots/<model>/epoch_NNNN.pt`;
+  the job reads a scratch copy). When the chosen epoch is the one the training kept, the checkpoint is used.
+- With `PICK=family` a model whose families chose different epochs is loaded once per epoch, one at a
+  time, each scoring its own families' tasks; the sample figures are then not drawn.
+- Results keep the model's own name, so the report, the leaderboard and `compare_testsets.py` read as
+  usual. Which epoch scored which task is in `weights.json`, in `run_info.json` and at the top of
+  `report.md`.
+- The runs are `<run_id>-chosen` (with a test file: `<run_id>-chosen-test-<name>`), so `RESUME=latest`
+  never continues a run of the kept weights with other weights, and a resumed run must keep the same
+  choice. `submit_testsets.sh` with `FROM_SWEEP` writes its comparison to `$RESULTS_DIR/testsets_chosen/`
+  (only those runs; it lists the epochs used), next to `$RESULTS_DIR/testsets/` for the kept weights.
+  By hand: `python compare_testsets.py $RESULTS_DIR --weights chosen --out ...` (or `--weights kept`).
+- The sweep should have scored the validation split (its default). If it scored test, the evaluation
+  warns that the chosen epochs' test scores are optimistic.
+- If the model was trained further after the sweep (`continue: true`), the log says so: the sweep did
+  not see the newer epochs, so run it again.
 
 ### Training a finished model for more epochs
 

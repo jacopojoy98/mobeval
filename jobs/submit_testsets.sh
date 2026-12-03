@@ -9,6 +9,9 @@
 # Optional variables: MODELS=A:B (only these models), QUEUE=q02daneel (q07daneel runs 2 jobs per user
 # at a time, q02daneel 6; extra jobs simply wait), WALLTIME=24:00:00 (per evaluation job; default the
 # 12 h of evaluate.pbs).
+# Chosen epochs instead of the weights each training kept: FROM_SWEEP=latest (and PICK=family, or
+# EPOCHS=MODEL=EPOCH:...; see jobs/evaluate.pbs). The comparison then reads only those runs and is written
+# to $RESULTS_DIR/testsets_chosen/, next to the comparison of the kept weights.
 # Each file must have the columns of the config's test_path. Results: one run per test set,
 # $RESULTS_DIR/runs/<run_id>-test-<file name>/, and the comparison in $RESULTS_DIR/testsets/.
 set -euo pipefail
@@ -30,11 +33,14 @@ for f in "${files[@]}"; do
     case "$f" in *,*) echo "skipping $f: qsub -v cannot pass a path containing a comma"; continue;; esac
     name="$(basename "$f")"; name="${name%.*}"
     id=$(qsub -N "t_${name:0:12}" ${QUEUE:+-q "$QUEUE"} ${WALLTIME:+-l "walltime=$WALLTIME"} \
-         -v "CONFIG=$CONFIG,RESULTS_DIR=$RESULTS_DIR,TEST_FILE=$f${MODELS:+,MODELS=$MODELS}" jobs/evaluate.pbs)
+         -v "CONFIG=$CONFIG,RESULTS_DIR=$RESULTS_DIR,TEST_FILE=$f${MODELS:+,MODELS=$MODELS}${FROM_SWEEP:+,FROM_SWEEP=$FROM_SWEEP}${PICK:+,PICK=$PICK}${EPOCHS:+,EPOCHS=$EPOCHS}" \
+         jobs/evaluate.pbs)
     echo "  $name: $id"
     DEPS="${DEPS:+$DEPS:}$id"
 done
 [ -n "$DEPS" ] || { echo "nothing submitted"; exit 1; }
-cid=$(qsub -W "depend=afterany:$DEPS" -v "RESULTS_DIR=$RESULTS_DIR" jobs/compare_testsets.pbs)
+WEIGHTS=""
+if [ -n "${FROM_SWEEP:-}" ] || [ -n "${EPOCHS:-}" ]; then WEIGHTS=chosen; fi
+cid=$(qsub -W "depend=afterany:$DEPS" -v "RESULTS_DIR=$RESULTS_DIR${WEIGHTS:+,WEIGHTS=$WEIGHTS}" jobs/compare_testsets.pbs)
 echo "comparison (after all of them): $cid"
-echo "track with: qstat -u ${USER:-$(whoami)}   |   results: $RESULTS_DIR/testsets/report.md"
+echo "track with: qstat -u ${USER:-$(whoami)}   |   results: $RESULTS_DIR/testsets${WEIGHTS:+_$WEIGHTS}/report.md"

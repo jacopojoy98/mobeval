@@ -9,9 +9,15 @@ keeps the newest run of each test set, and writes into --out:
 
   testsets_leaderboard.csv   every result of every test set (the runs' leaderboards, stacked)
   testsets_headline.csv      the headline metric of each task: task, protocol, model x test set
-  report.md                  the test sets (size, run, grid) and, per family, task · model x test set
+  testsets_epochs.csv        for runs of chosen epochs (evaluate --from-sweep / --epoch): which epoch
+                             scored which task families
+  report.md                  the test sets (size, run, weights, grid) and, per family, task · model x test set
   70_testsets_overview       each model's median gain over the best baseline, per family and test set
   71_testsets_<family>       each model's value on each test set, next to that test set's best baseline
+
+Each model's numbers come from its newest run on each test set. `--weights kept` keeps only runs of
+the weights each training kept, `--weights chosen` only runs of chosen epochs (run ids
+<run_id>-chosen-test-<name>), so the two can be compared side by side in two output folders.
 
 Run it on your own machine (copy the runs' leaderboard.csv and run_info.json) or in a short job:
 jobs/compare_testsets.pbs, which submit_testsets.sh queues after the evaluations.
@@ -54,11 +60,47 @@ def find_runs(root: Path) -> pd.DataFrame:
             rows.append(dict(test_set=ts.get("name") or d.name.split("-test-", 1)[1], run_id=d.name, dir=str(d),
                              path=ts.get("path"), grid=ts.get("grid"), train_fingerprint=ts.get("train_fingerprint"),
                              users=ts.get("test_users"), trajectories=ts.get("test_trajectories"),
-                             errors=len(info.get("errors") or [])))
+                             errors=len(info.get("errors") or []), weights=weights_label(info)))
     if not rows:
         return pd.DataFrame()
     runs = pd.DataFrame(rows).sort_values("run_id")
     return runs.drop_duplicates("run_id", keep="first").reset_index(drop=True)   # the same run in both places
+
+
+def weights_label(info: dict) -> str:
+    """Which weights a run scored: `kept` (each training's lowest validation loss), or the epochs chosen
+    by `mobeval evaluate --from-sweep / --epoch` (its run_info.json `weights`), e.g. `sweep:family`."""
+    w = info.get("weights") or {}
+    return str(w.get("mode") or "kept")
+
+
+def epochs_used(runs: pd.DataFrame) -> pd.DataFrame:
+    """For runs of chosen epochs: model, test set, epoch, tasks (from run_info.json)."""
+    rows = []
+    for r in runs.itertuples():
+        if r.weights == "kept":
+            continue
+        try:
+            info = json.loads((Path(r.dir) / "run_info.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        for w in (info.get("weights") or {}).get("rows", []):
+            rows.append(dict(test_set=r.test_set, run_id=r.run_id, model=w.get("model"), weights=w.get("weights"),
+                             epoch=w.get("epoch"), families=", ".join(w.get("families") or []),
+                             chosen_by=w.get("chosen_by"), sweep=w.get("sweep")))
+    return pd.DataFrame(rows)
+
+
+def epochs_markdown(ep: pd.DataFrame) -> str:
+    out = ["## Chosen epochs", "",
+           "Runs of chosen epochs (`mobeval evaluate --from-sweep / --epoch`): which weights scored which task "
+           "families. Families not listed for a model were scored with its other row.", "",
+           "| test set | model | weights | families | chosen by |", "|---|---|---|---|---|"]
+    for r in ep.itertuples():
+        w = f"epoch {r.epoch}" if r.weights == "snapshot" else f"kept (epoch {r.epoch})"
+        out.append(f"| {r.test_set} | {r.model} | {w} | {r.families or '-'} | {r.chosen_by}"
+                   + (f" (`{r.sweep}`)" if isinstance(r.sweep, str) and r.sweep else "") + " |")
+    return "\n".join(out) + "\n"
 
 
 def load_all(runs: pd.DataFrame) -> pd.DataFrame:
@@ -111,10 +153,11 @@ def markdown(runs: pd.DataFrame, df: pd.DataFrame, h: pd.DataFrame, order) -> st
            "gain over that test set's best baseline (+20% = 20% better than the best baseline, -100% = twice "
            "its error). The baselines are refitted on nothing: what changes from one column to the next is "
            "only the data being scored.", "", "## Test sets", "",
-           "| test set | trajectories | users | run | models from this run | errors |",
-           "|---|---:|---:|---|---|---:|"]
+           "| test set | trajectories | users | run | weights | models from this run | errors |",
+           "|---|---:|---:|---|---|---|---:|"]
     for r in runs.itertuples():
-        out.append(f"| {r.test_set} | {_n(r.trajectories)} | {_n(r.users)} | `{r.run_id}` | {r.models} | {r.errors} |")
+        out.append(f"| {r.test_set} | {_n(r.trajectories)} | {_n(r.users)} | `{r.run_id}` | {r.weights} | {r.models} "
+                   f"| {r.errors} |")
     out += ["", "When a test set has several runs, each model's numbers come from the newest run that "
             "evaluated it.", ""]
     grids = runs.grid.dropna().unique()
@@ -295,12 +338,20 @@ def main(argv=None):
     ap.add_argument("--format", default="png", help="figure formats, comma-separated (png,pdf,svg)")
     ap.add_argument("--models", nargs="*", help="only these models")
     ap.add_argument("--test-sets", nargs="*", help="only these test sets, in this order")
+    ap.add_argument("--weights", choices=["newest", "kept", "chosen"], default="newest",
+                    help="which runs: newest (default: each model's newest run, whatever its weights), kept (only "
+                         "runs of the weights each training kept) or chosen (only runs of epochs chosen with "
+                         "`mobeval evaluate --from-sweep / --epoch`)")
     a = ap.parse_args(argv)
     root = Path(a.results)
     out = Path(a.out) if a.out else root / "testsets"
     runs = find_runs(root)
     if runs.empty:
         raise SystemExit(f"no test-set runs (runs/*-test-*/leaderboard.csv) under {root}")
+    if a.weights != "newest":
+        runs = runs[runs.weights.eq("kept") if a.weights == "kept" else runs.weights.ne("kept")]
+        if runs.empty:
+            raise SystemExit(f"no test-set runs with --weights {a.weights} under {root}")
     if a.test_sets:
         runs = runs[runs.test_set.isin(a.test_sets)]
         runs = runs.assign(_o=runs.test_set.map(a.test_sets.index)).sort_values(["_o", "run_id"]).drop(columns="_o")
@@ -317,7 +368,12 @@ def main(argv=None):
     table = headline_table(df, order)
     table.to_csv(out / "testsets_headline.csv", index=False)
     h = headline(df, order)
-    (out / "report.md").write_text(markdown(used, df, h, order))
+    md = markdown(used, df, h, order)
+    ep = epochs_used(used)
+    if not ep.empty:
+        ep.to_csv(out / "testsets_epochs.csv", index=False)
+        md += "\n" + epochs_markdown(ep)
+    (out / "report.md").write_text(md)
     P.style()
     formats = [f.strip() for f in a.format.split(",") if f.strip()]
     models = P.model_order(df)

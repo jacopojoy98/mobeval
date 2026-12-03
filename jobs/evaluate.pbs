@@ -16,6 +16,16 @@
 #   qsub -v CONFIG=...,RESULTS_DIR=...,TEST_FILE=/home/jcolombini/data/Test/test_A.csv jobs/evaluate.pbs
 # Its run is <run_id>-test-test_A; RESUME=latest then carries on that test set's own latest run.
 # Every file of a folder, plus a comparison of them all: bash jobs/submit_testsets.sh
+#
+# The epochs a snapshot sweep (jobs/evaluate_snapshots.pbs) chose, instead of the weights each training
+# kept (see mobeval/chosen.py):
+#   qsub -v CONFIG=...,RESULTS_DIR=...,FROM_SWEEP=latest,PICK=family jobs/evaluate.pbs
+#   FROM_SWEEP=latest   each model's newest snapshot run; or a run id (<run_id>-snapshots)
+#   PICK=overall        each model's best overall epoch for every task (default); PICK=family: each task
+#                       family with the epoch that does best on it
+#   EPOCHS=CLIPMobility=2000:TransferTraj=kept   by hand (number, kept or last), with or without FROM_SWEEP
+# Its runs are <run_id>-chosen (with TEST_FILE: <run_id>-chosen-test-<name>); weights.json says which
+# epoch scored which task. RESUME=latest carries on the newest of those runs.
 
 cd "$PBS_O_WORKDIR"
 source jobs/env.sh
@@ -31,10 +41,20 @@ if [ -n "${TEST_FILE:-}" ]; then
     TEST_COPY="$SCRATCH/data/testsets/$(basename "$TEST_FILE")"
 fi
 
+# chosen epochs: the snapshots are read where the training jobs left them (a scratch copy of the
+# chosen ones is made by mobeval itself)
+CHOSEN=()
+if [ -n "${FROM_SWEEP:-}" ] || [ -n "${EPOCHS:-}" ]; then
+    CHOSEN=(--snapshot-dir "$RESULTS_DIR/snapshots" "$MOBEVAL_PERSIST_DIR/snapshots")
+    [ -n "${FROM_SWEEP:-}" ] && CHOSEN+=(--from-sweep "$FROM_SWEEP")
+    [ -n "${PICK:-}" ] && CHOSEN+=(--pick "$PICK")
+    [ -n "${EPOCHS:-}" ] && CHOSEN+=(--epoch ${EPOCHS//:/ })
+fi
+
 status=0
 run_mobeval evaluate --config "$SCRATCH/config.yaml" --device cuda -v \
     ${MODELS:+--models ${MODELS//:/ }} ${RESUME:+--resume "$RESUME"} \
-    ${TEST_FILE:+--test-path "$TEST_COPY"} ${TEST_NAME:+--test-name "$TEST_NAME"} || status=$?
+    ${TEST_FILE:+--test-path "$TEST_COPY"} ${TEST_NAME:+--test-name "$TEST_NAME"} ${CHOSEN[@]+"${CHOSEN[@]}"} || status=$?
 
 #run_mobeval evaluate --config "$SCRATCH/config.yaml" --device cuda -v \
 #    ${RESUME:+--resume "$RESUME"} || status=$?

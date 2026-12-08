@@ -783,7 +783,8 @@ def main(argv=None):
     n.add_argument("--snapshot-dir", nargs="*", help="snapshots, evaluate --from-sweep/--epoch: extra folders "
                    "holding <model>/epoch_*.pt (<output_dir>/snapshots, <persist_dir>/snapshots and "
                    "$RESULTS_DIR/snapshots are always searched)")
-    n.add_argument("--tasks", nargs="*", help="snapshots: only these tasks (default: eval.tasks, without efficiency)")
+    n.add_argument("--tasks", nargs="*", help="snapshots: only these tasks (default: eval.tasks, without efficiency); "
+                   "evaluate: only these tasks, in place of eval.tasks (e.g. recovery next_location)")
     n.add_argument("--train-eval", action="store_true",
                    help="snapshots: also score each snapshot on a sample of the training data (eval.train_eval)")
     c = ap.add_argument_group("chosen epochs (evaluate the epochs a snapshot sweep chose; see mobeval/chosen.py)")
@@ -977,6 +978,14 @@ def _load_cfg(args, ap):
         ap.error("--from-sweep / --epoch are for `mobeval evaluate`")
     if args.pick != "overall" and not args.from_sweep:
         ap.error("--pick needs --from-sweep")
+    if args.tasks is not None and args.command not in ("evaluate", "snapshots"):
+        ap.error("--tasks is for `mobeval evaluate` and `mobeval snapshots`")
+    if args.tasks is not None and args.command == "evaluate":
+        from .tasks import TASK_NAMES
+        unknown = sorted(set(args.tasks) - set(TASK_NAMES))
+        if unknown or not args.tasks:
+            ap.error(f"--tasks: unknown or no tasks {unknown}; known: {' '.join(TASK_NAMES)}")
+        cfg.setdefault("eval", {})["tasks"] = list(dict.fromkeys(args.tasks))
     if getattr(args, "test_path", None):
         if args.command != "evaluate":
             ap.error("--test-path is for `mobeval evaluate` (models are trained on the config's own data)")

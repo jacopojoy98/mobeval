@@ -6,7 +6,9 @@
 #       bash jobs/submit_testsets.sh /home/jcolombini/data/Test
 #
 # Arguments: the folder, and optionally a file pattern (default "*.csv").
-# Optional variables: MODELS=A:B (only these models), QUEUE=q02daneel (q07daneel runs 2 jobs per user
+# Optional variables: MODELS=A:B (only these models), TASKS=recovery:next_location (only these tasks;
+# names as in eval.tasks: recovery next_location continuous mode_classification generation
+# user_identification anomaly_detection retrieval efficiency), QUEUE=q02daneel (q07daneel runs 2 jobs per user
 # at a time, q02daneel 6; extra jobs simply wait), WALLTIME=24:00:00 (per evaluation job; default the
 # 12 h of evaluate.pbs).
 # Chosen epochs instead of the weights each training kept: FROM_SWEEP=latest (and PICK=family, or
@@ -33,7 +35,7 @@ for f in "${files[@]}"; do
     case "$f" in *,*) echo "skipping $f: qsub -v cannot pass a path containing a comma"; continue;; esac
     name="$(basename "$f")"; name="${name%.*}"
     id=$(qsub -N "t_${name:0:12}" ${QUEUE:+-q "$QUEUE"} ${WALLTIME:+-l "walltime=$WALLTIME"} \
-         -v "CONFIG=$CONFIG,RESULTS_DIR=$RESULTS_DIR,TEST_FILE=$f${MODELS:+,MODELS=$MODELS}${FROM_SWEEP:+,FROM_SWEEP=$FROM_SWEEP}${PICK:+,PICK=$PICK}${EPOCHS:+,EPOCHS=$EPOCHS}" \
+         -v "CONFIG=$CONFIG,RESULTS_DIR=$RESULTS_DIR,TEST_FILE=$f${MODELS:+,MODELS=$MODELS}${TASKS:+,TASKS=$TASKS}${FROM_SWEEP:+,FROM_SWEEP=$FROM_SWEEP}${PICK:+,PICK=$PICK}${EPOCHS:+,EPOCHS=$EPOCHS}" \
          jobs/evaluate.pbs)
     echo "  $name: $id"
     DEPS="${DEPS:+$DEPS:}$id"
